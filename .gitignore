@@ -3,4 +3,3 @@ dist/
 .venv/
 __pycache__/
 backend/data/tratativas.db
-.env
