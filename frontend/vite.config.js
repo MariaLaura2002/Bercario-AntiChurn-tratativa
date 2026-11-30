@@ -7,7 +7,7 @@ export default defineConfig(({ mode }) => {
   const alvo = env.VITE_API_PROXY || 'http://127.0.0.1:8000'
   return {
     plugins: [react()],
-    server: { port: 5173, proxy: { '/api': { target: alvo, changeOrigin: true } } },
+    server: { port: 5176, proxy: { '/api': { target: alvo, changeOrigin: true } } },
     preview: { port: 4173, proxy: { '/api': { target: alvo, changeOrigin: true } } },
   }
 })
