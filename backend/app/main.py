@@ -79,9 +79,11 @@ def recarregar():
 
 
 @app.get("/api/filtros")
-def filtros():
+def filtros(territorio: Optional[str] = None):
     df = data_loader.carregar()
-    ordenar = lambda col: sorted(df[col].dropna().unique().tolist())
+    if territorio:
+        df = df[df["TERRITORIO_RSI"] == territorio]
+    ordenar = lambda col: sorted(df[col].dropna().astype(str).unique().tolist())
     return {
         "territorios": ordenar("TERRITORIO_RSI"),
         "sub_rsi": ordenar("SUB_RSI"),
@@ -95,11 +97,32 @@ def filtros():
 def kpis(territorio: Optional[str] = None, sub_rsi: Optional[str] = None,
          cidade: Optional[str] = None, segmento: Optional[str] = None):
     df = _filtrar(data_loader.carregar(), territorio, sub_rsi, cidade, segmento)
-    fila = df[df["NA_FILA"]]
+    fila = df[df["NA_FILA"]].copy()
+    chaves = set(df["CHV_CTR_IBGE"].astype(str))
+    trat = [t for t in tratativas_db.listar() if str(t["chv_ctr_ibge"]) in chaves]
+
+    # Os cards mostram somente a fila ainda pendente. A tratativa mais recente
+    # retira o contrato dos KPIs quando a ação o classifica como TRATADO.
+    ultimas_tratativas = {}
+    for t in trat:
+        chave_t = str(t.get("chv_ctr_ibge") or "")
+        atual = ultimas_tratativas.get(chave_t)
+        ordem_t = (str(t.get("registrado_em") or ""), int(t.get("id") or 0))
+        ordem_atual = (str(atual.get("registrado_em") or ""), int(atual.get("id") or 0)) if atual else ("", 0)
+        if chave_t and (atual is None or ordem_t >= ordem_atual):
+            ultimas_tratativas[chave_t] = t
+
+    def classificado_como_tratado(chave):
+        tratativa = ultimas_tratativas.get(str(chave))
+        if not tratativa:
+            return False
+        # Sem data de retorno, a tratativa está finalizada.
+        return not str(tratativa.get("data_retorno") or "").strip()
+
+
+    fila = fila[~fila["CHV_CTR_IBGE"].astype(str).map(classificado_como_tratado)]
     por_p = fila["PRIORIDADE"].value_counts().to_dict()
 
-    chaves = set(df["CHV_CTR_IBGE"])
-    trat = [t for t in tratativas_db.listar() if t["chv_ctr_ibge"] in chaves]
     hoje = date.today().isoformat()
     semana = (date.today() - timedelta(days=6)).isoformat()
     trat_semana = [t for t in trat if t["registrado_em"][:10] >= semana]
@@ -126,7 +149,8 @@ def kpis(territorio: Optional[str] = None, sub_rsi: Optional[str] = None,
 @app.get("/api/fila")
 def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca: Optional[str] = None,
          territorio: Optional[str] = None, sub_rsi: Optional[str] = None, cidade: Optional[str] = None,
-         segmento: Optional[str] = None, limite: int = Query(200, ge=1, le=2000)):
+         segmento: Optional[str] = None, finalizados: bool = False,
+         limite: int = Query(200, ge=1, le=2000)):
     df = _filtrar(data_loader.carregar(), territorio, sub_rsi, cidade, segmento)
     df = df[df["NA_FILA"]]
     if prioridade:
@@ -134,16 +158,67 @@ def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca:
     if busca:
         b = busca.strip().upper()
         df = df[df["CHV_CTR_IBGE"].str.contains(b, regex=False) | df["CIDADE"].str.contains(b, regex=False)]
+
+    # Seleciona a ocorrência mais recente de cada cliente.
+    ultimas_tratativas = {}
+    for t in tratativas_db.listar():
+        chave_t = str(t.get("chv_ctr_ibge") or "")
+        if not chave_t:
+            continue
+        atual = ultimas_tratativas.get(chave_t)
+        ordem_t = (str(t.get("registrado_em") or ""), int(t.get("id") or 0))
+        ordem_atual = (str(atual.get("registrado_em") or ""), int(atual.get("id") or 0)) if atual else ("", 0)
+        if atual is None or ordem_t >= ordem_atual:
+            ultimas_tratativas[chave_t] = t
+
+    def dados_tratativa(chave):
+        tratativa = ultimas_tratativas.get(str(chave))
+        if not tratativa:
+            return {"tratado": False, "finalizado": False, "acoes_tratativa": [], "sinal_tratativa": None}
+        acoes = tratativa.get("acoes") or []
+        if isinstance(acoes, str):
+            try:
+                import json
+                acoes = json.loads(acoes)
+            except Exception:
+                acoes = [acoes]
+        acoes = [str(a).strip() for a in acoes if str(a).strip()]
+        data_retorno = str(tratativa.get("data_retorno") or "").strip()
+        finalizado = not data_retorno
+        return {
+            "tratado": finalizado,
+            "finalizado": finalizado,
+            "acoes_tratativa": acoes,
+            "sinal_tratativa": "FINALIZADO" if finalizado else " · ".join(acoes) or "RETORNO AGENDADO",
+            "data_retorno_tratativa": data_retorno or None,
+        }
+
+
+    # A aba FINALIZADOS contém clientes cuja tratativa mais recente não possui data de retorno.
+    # Com data de retorno, o cliente permanece na fila para acompanhamento.
+    sinais = {str(chave): dados_tratativa(chave) for chave in df["CHV_CTR_IBGE"].astype(str).tolist()}
+    mascara_finalizado = df["CHV_CTR_IBGE"].astype(str).map(lambda chave: sinais[chave]["finalizado"])
+    df = df[mascara_finalizado] if finalizados else df[~mascara_finalizado]
+
     total = int(len(df))
     df = df.sort_values(["SCORE", "DIA_VIDA"], ascending=[False, False]).head(limite)
-    tratados = {t["chv_ctr_ibge"] for t in tratativas_db.listar()}
-    itens = [{
-        "chave": r["CHV_CTR_IBGE"], "chave_mascarada": _mascarar(r["CHV_CTR_IBGE"]),
-        "prioridade": r["PRIORIDADE"], "score": int(r["SCORE"]),
-        "cidade": r["CIDADE"], "territorio": r["TERRITORIO_RSI"], "sub_rsi": r["SUB_RSI"],
-        "data_d0": r["DATA_D0"].isoformat(), "dia_vida": int(r["DIA_VIDA"]),
-        "chips": _chips(r), "jornada": r["JORNADA_30D"], "tratado": r["CHV_CTR_IBGE"] in tratados,
-    } for r in df.to_dict("records")]
+    itens = []
+    for r in df.to_dict("records"):
+        chave_r = str(r["CHV_CTR_IBGE"])
+        sinal = sinais.get(chave_r, dados_tratativa(chave_r))
+        itens.append({
+            "chave": chave_r, "chave_mascarada": _mascarar(chave_r),
+            "prioridade": r["PRIORIDADE"], "score": int(r["SCORE"]),
+            "cidade": r["CIDADE"], "territorio": r["TERRITORIO_RSI"], "sub_rsi": r["SUB_RSI"],
+            "data_d0": r["DATA_D0"].isoformat(), "dia_vida": int(r["DIA_VIDA"]),
+            "chips": _chips(r), "jornada": r["JORNADA_30D"], **sinal,
+        })
+    assumidas = {d["chv_ctr_ibge"]: d for d in tratativas_db.listar_demandas_assumidas()}
+    for item in itens:
+        reserva = assumidas.get(str(item["chave"]))
+        item["demanda_assumida"] = bool(reserva)
+        item["assumida_por"] = reserva["responsavel"] if reserva else None
+        item["assumida_em"] = reserva["assumido_em"] if reserva else None
     return {"total": total, "exibidos": len(itens), "itens": itens}
 
 
@@ -181,8 +256,41 @@ def cliente(chave: str):
     }
 
 
+RESPONSAVEIS_DEMANDA = {
+    "MARIA LAURA DA SILVA DO PRADO",
+    "ROBERTA VIEIRA RUBIN",
+    "GABRIELA GARCIA",
+}
+
+class AssumirDemandaIn(BaseModel):
+    responsavel: str
+
+@app.get("/api/demandas/assumidas")
+def listar_demandas_assumidas():
+    return tratativas_db.listar_demandas_assumidas()
+
+@app.post("/api/demandas/{chave}/assumir")
+def assumir_demanda(chave: str, dados: AssumirDemandaIn):
+    responsavel = dados.responsavel.strip().upper()
+    if responsavel not in RESPONSAVEIS_DEMANDA:
+        raise HTTPException(422, "Responsável inválido.")
+    sucesso, reserva = tratativas_db.assumir_demanda(chave, responsavel)
+    if not sucesso:
+        raise HTTPException(409, f"Demanda já assumida por {reserva['responsavel']} desde {reserva['assumido_em']}.")
+    return reserva
+
+@app.delete("/api/demandas/{chave}/assumir")
+def liberar_demanda(chave: str, responsavel: str):
+    if not tratativas_db.liberar_demanda(chave, responsavel.strip().upper()):
+        atual = tratativas_db.obter_demanda_assumida(chave)
+        if atual:
+            raise HTTPException(409, f"A demanda está assumida por {atual['responsavel']}.")
+        raise HTTPException(404, "A demanda não está assumida.")
+    return {"ok": True}
+
 class TratativaIn(BaseModel):
     nome_cliente: Optional[str] = None
+    responsavel_tratamento: Optional[str] = None
     chave: str
     resultado: str
     agente: Optional[str] = None
@@ -201,12 +309,38 @@ def criar_tratativa(t: TratativaIn):
         raise HTTPException(422, f"Resultado inválido. Use: {', '.join(RESULTADOS)}")
     if not (data_loader.carregar()["CHV_CTR_IBGE"] == t.chave).any():
         raise HTTPException(404, "Chave não encontrada na base.")
-    return tratativas_db.inserir(t.model_dump() if hasattr(t, "model_dump") else t.dict())
+    criada = tratativas_db.inserir(t.model_dump() if hasattr(t, "model_dump") else t.dict())
+    tratativas_db.liberar_demanda(t.chave, forcar=True)
+    return criada
 
 
 @app.get("/api/tratativas")
 def listar_tratativas(chave: Optional[str] = None):
     return tratativas_db.listar(chave)
+
+
+@app.put("/api/tratativas/{tratativa_id}")
+def editar_tratativa(tratativa_id: int, t: TratativaIn):
+    dados = t.model_dump() if hasattr(t, "model_dump") else t.dict()
+    atualizada = tratativas_db.atualizar(tratativa_id, dados)
+    if not atualizada:
+        raise HTTPException(404, "Tratativa não encontrada.")
+    return atualizada
+
+
+@app.delete("/api/tratativas/{tratativa_id}")
+def excluir_tratativa(tratativa_id: int):
+    excluida = tratativas_db.excluir(tratativa_id)
+    if not excluida:
+        raise HTTPException(404, "Tratativa não encontrada.")
+
+    # Remove também os arquivos de anexos vinculados à tratativa.
+    pasta_anexos = config.DATA_DIR / "anexos_tratativas" / str(tratativa_id)
+    if pasta_anexos.exists():
+        import shutil
+        shutil.rmtree(pasta_anexos, ignore_errors=True)
+
+    return {"status": "ok", "id": tratativa_id, "mensagem": "Tratativa excluída com sucesso."}
 
 
 class AnexoIn(BaseModel):
