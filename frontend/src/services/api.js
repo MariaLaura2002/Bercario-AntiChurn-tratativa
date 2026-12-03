@@ -34,10 +34,13 @@ const qs = (p) => {
 export const api = {
   health: () => req('/health'),
   recarregar: () => req('/recarregar', { method: 'POST' }),
-  filtros: () => req('/filtros'),
+  filtros: (params = {}) => req(`/filtros${qs(params)}`),
   kpis: (filtros) => req(`/kpis${qs(filtros)}`),
   fila: (params) => req(`/fila${qs(params)}`),
   cliente: (chave) => req(`/clientes/${encodeURIComponent(chave)}`),
   tratativas: (chave) => req(`/tratativas${qs({ chave })}`),
   registrarTratativa: (dados) => req('/tratativas', { method: 'POST', body: JSON.stringify(dados) }),
+  demandasAssumidas: () => req('/demandas/assumidas'),
+  assumirDemanda: (chave, responsavel) => req(`/demandas/${encodeURIComponent(chave)}/assumir`, { method: 'POST', body: JSON.stringify({ responsavel }) }),
+  liberarDemanda: (chave, responsavel) => req(`/demandas/${encodeURIComponent(chave)}/assumir${qs({ responsavel })}`, { method: 'DELETE' }),
 }

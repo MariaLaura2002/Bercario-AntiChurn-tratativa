@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { api } from '../services/api.js'
 import { ACOES, CAUSAS, RESULTADOS, SENTIMENTOS } from '../constants/acolher.js'
 
-const vazio = { resultado: RESULTADOS[0], sentimento_inicio: null, sentimento_fim: null, causas: [], acoes: [], compromisso: '', data_retorno: '', observacao: '', nome_cliente: '' }
+const RESPONSAVEIS = ['MARIA LAURA DA SILVA DO PRADO', 'ROBERTA VIEIRA RUBIN', 'GABRIELA GARCIA']
+
+const vazio = { responsavel_tratamento: '', resultado: RESULTADOS[0], sentimento_inicio: null, sentimento_fim: null, causas: [], acoes: [], compromisso: '', data_retorno: '', observacao: '', nome_cliente: '' }
 
 export default function RegistroTratativa({ chave, onRegistrado, onErro }) {
   const [f, setF] = useState(vazio)
@@ -15,6 +17,7 @@ export default function RegistroTratativa({ chave, onRegistrado, onErro }) {
 
   const enviar = async (proximo) => {
     if (!chave) return
+    if (!f.responsavel_tratamento) { onErro('Selecione o responsável pelo tratamento.'); return }
     if (!proximo && !f.data_retorno) { onErro('Informe a data de retorno para agendar.'); return }
     setSalvando(true)
     try {
@@ -43,6 +46,11 @@ export default function RegistroTratativa({ chave, onRegistrado, onErro }) {
     <div className="card">
       <div className="ch"><span className="t"><em>[04]</em>REGISTRO DA TRATATIVA</span><span className="x">→ TBL_TRATATIVA</span></div>
       <fieldset className="fm" disabled={!chave || salvando}>
+        <div className="fl">Responsável pelo tratamento</div>
+        <select className="in" value={f.responsavel_tratamento} onChange={(e) => set('responsavel_tratamento', e.target.value)} required>
+          <option value="">SELECIONE O RESPONSÁVEL</option>
+          {RESPONSAVEIS.map((nome) => <option key={nome} value={nome}>{nome}</option>)}
+        </select>
         <div className="fl">Cliente contatado</div>
         <input className="in" placeholder="Nome do cliente com quem falamos" value={f.nome_cliente} onChange={(e) => set('nome_cliente', e.target.value)} />
         <div className="fl">Anexo da tratativa</div>
