@@ -7,6 +7,7 @@ import RegistroTratativa from './components/RegistroTratativa.jsx'
 import HistoricoTratativas from './components/HistoricoTratativas.jsx'
 import Casos from './components/Casos.jsx'
 import ResumoDia from './components/ResumoDia.jsx'
+import DashboardBercario from './components/DashboardBercario.jsx'
 import Toast from './components/Toast.jsx'
 import { api } from './services/api.js'
 import { useApi } from './hooks/useApi.js'
@@ -52,6 +53,7 @@ export default function App() {
         <button type="button" className={`btn ${tela === 'historico' ? 'red' : ''}`} onClick={() => abrirTela('historico')}>HISTÓRICO DE CONTATOS</button>
         <button type="button" className={`btn finalizados-topo ${tela === 'finalizados' ? 'on' : ''}`} onClick={() => abrirTela('finalizados')}>FINALIZADOS</button>
         <button type="button" className={`btn resumo-topo-btn ${tela === 'resumo' ? 'on' : ''}`} onClick={() => abrirTela('resumo')}>RESUMO DO DIA</button>
+        <button type="button" className={`btn dashboard-topo-btn ${tela === 'dashboard' ? 'on' : ''}`} onClick={() => abrirTela('dashboard')}>DASHBOARD BERÇÁRIO</button>
       </nav>
 
       {tela === 'operacao' && <section className="grid">
@@ -66,6 +68,7 @@ export default function App() {
       </section>}
 
       {tela === 'resumo' && <ResumoDia versao={versao} onAvisar={avisar} />}
+      {tela === 'dashboard' && <DashboardBercario />}
       {tela === 'casos' && <Casos chaveSelecionada={chave} onAvisar={avisar} />}
       {tela === 'historico' && <HistoricoTratativas versao={versao} onSelecionarCliente={(cliente) => { setChave(cliente); setTela('operacao') }} />}
 
