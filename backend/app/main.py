@@ -9,12 +9,16 @@ from typing import List, Optional
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import config, data_loader, regras, tratativas_db, casos_db
+from . import config, data_loader, regras, tratativas_db, casos_db, dashboard_base, relatorio_semanal, tratamento_status, fechamento
 
 app = FastAPI(title="AntiChurn API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_origin_regex=config.CORS_ORIGIN_REGEX,
+                   allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 RESULTADOS = ["Falou com titular", "Falou c/ terceiro", "Não atendeu", "Pediu retorno", "Nº inválido"]
 CONTATO_EFETIVO = {"Falou com titular", "Falou c/ terceiro"}
@@ -22,7 +26,12 @@ CONTATO_EFETIVO = {"Falou com titular", "Falou c/ terceiro"}
 
 @app.on_event("startup")
 def _startup():
-    data_loader.carregar()
+    # Carrega a tbl_antichurn do MySQL. Se falhar, a API sobe mesmo assim e
+    # tenta novamente na primeira requisição (o erro aparece em /api/health).
+    try:
+        data_loader.carregar()
+    except Exception as exc:
+        print(f"[AntiChurn] Base nao carregada na inicializacao: {exc}")
 
 
 # ---------------- utilitários ----------------
@@ -66,6 +75,46 @@ def _chips(r) -> list:
     return c
 
 
+def _ultimas_reaberturas() -> dict:
+    """Última reabertura de cada cliente + total de reaberturas."""
+    mapa = {}
+    for r in tratativas_db.listar_reaberturas():  # ordem: mais recente primeiro
+        chave = str(r.get("chv_ctr_ibge") or "")
+        if not chave:
+            continue
+        if chave not in mapa:
+            mapa[chave] = {**r, "total": 0}
+        mapa[chave]["total"] += 1
+    return mapa
+
+
+def _esta_finalizado(tratativa: dict, reabertura: dict | None) -> bool:
+    """Concluído = última tratativa sem data de retorno e sem retorno do cliente depois dela."""
+    if str(tratativa.get("data_retorno") or "").strip():
+        return False
+    if reabertura and str(reabertura.get("reaberto_em") or "") >= str(tratativa.get("registrado_em") or ""):
+        return False
+    return True
+
+
+def _mascara_busca(df: pd.DataFrame, termo: str) -> pd.Series:
+    """Busca exata: número = contrato ou chave iguais; texto = cidade.
+
+    Antes a busca usava "contém", e um contrato trazia também outras chaves que
+    tinham aquela sequência de dígitos (ex.: 2109890 encontrava 21098908).
+    """
+    termo = (termo or "").strip().upper()
+    chaves = df["CHV_CTR_IBGE"].fillna("").astype(str).str.strip()
+    digitos = re.sub(r"\D", "", termo)
+    if digitos and digitos == termo.replace(" ", "").replace(".", "").replace("-", ""):
+        # A chave é contrato + código IBGE (7 dígitos).
+        contratos = df["CONTRATO"].fillna("").astype(str).str.strip() if "CONTRATO" in df.columns else chaves.str[:-7]
+        contratos = contratos.str.replace(r"\.0$", "", regex=True).str.lstrip("0")
+        return (chaves == digitos) | (contratos == digitos.lstrip("0"))
+    cidades = df["CIDADE"].fillna("").astype(str).str.upper()
+    return cidades.str.contains(termo, regex=False)
+
+
 # ---------------- endpoints ----------------
 @app.get("/api/health")
 def health():
@@ -76,6 +125,23 @@ def health():
 def recarregar():
     data_loader.carregar(forcar=True)
     return {"status": "ok", "base": data_loader.info()}
+
+
+@app.get("/api/dashboard/base")
+def dashboard_base_dados():
+    """Base do Dashboard Berçário gerada da mesma tbl_antichurn usada pela Central."""
+    try:
+        payload = dict(dashboard_base.obter())
+    except Exception as exc:
+        raise HTTPException(503, f"Base do dashboard indisponivel: {exc}")
+    # Situação de tratamento atualizada a cada chamada (mesma regra da Central).
+    try:
+        st = tratamento_status.calcular()
+        payload["tratamento"] = {"tratados": sorted(st["tratados"]), "concluidos": sorted(st["concluidos"]),
+                                 "criticos_novamente": sorted(st["criticos_novamente"])}
+    except Exception as exc:
+        payload["tratamento"] = {"tratados": [], "concluidos": [], "criticos_novamente": [], "erro": str(exc)}
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/filtros")
@@ -96,31 +162,23 @@ def filtros(territorio: Optional[str] = None):
 @app.get("/api/kpis")
 def kpis(territorio: Optional[str] = None, sub_rsi: Optional[str] = None,
          cidade: Optional[str] = None, segmento: Optional[str] = None):
-    df = _filtrar(data_loader.carregar(), territorio, sub_rsi, cidade, segmento)
+    base_total = data_loader.carregar()
+    df = _filtrar(base_total, territorio, sub_rsi, cidade, segmento)
     fila = df[df["NA_FILA"]].copy()
     chaves = set(df["CHV_CTR_IBGE"].astype(str))
-    trat = [t for t in tratativas_db.listar() if str(t["chv_ctr_ibge"]) in chaves]
+    todas_trat = tratativas_db.listar()
+    trat = [t for t in todas_trat if str(t["chv_ctr_ibge"]) in chaves]
+    status = tratamento_status.calcular(base_total, todas_trat)
 
-    # Os cards mostram somente a fila ainda pendente. A tratativa mais recente
-    # retira o contrato dos KPIs quando a ação o classifica como TRATADO.
-    ultimas_tratativas = {}
-    for t in trat:
-        chave_t = str(t.get("chv_ctr_ibge") or "")
-        atual = ultimas_tratativas.get(chave_t)
-        ordem_t = (str(t.get("registrado_em") or ""), int(t.get("id") or 0))
-        ordem_atual = (str(atual.get("registrado_em") or ""), int(atual.get("id") or 0)) if atual else ("", 0)
-        if chave_t and (atual is None or ordem_t >= ordem_atual):
-            ultimas_tratativas[chave_t] = t
-
-    def classificado_como_tratado(chave):
-        tratativa = ultimas_tratativas.get(str(chave))
-        if not tratativa:
-            return False
-        # Sem data de retorno, a tratativa está finalizada.
-        return not str(tratativa.get("data_retorno") or "").strip()
-
-
-    fila = fila[~fila["CHV_CTR_IBGE"].astype(str).map(classificado_como_tratado)]
+    # Regra única (Central = Dashboard Berçário): todo cliente com tratativa sai da
+    # contagem de críticos; volta se ficar CRÍTICO de novo ou se for reaberto.
+    chaves_fila = fila["CHV_CTR_IBGE"].astype(str)
+    eh_p0 = fila["PRIORIDADE"] == "P0"
+    p0_total = int(eh_p0.sum())
+    p0_tratados = int((eh_p0 & chaves_fila.isin(status["tratados"])).sum())
+    p0_novamente = int((eh_p0 & chaves_fila.isin(status["criticos_novamente"])).sum())
+    em_acompanhamento = int((chaves_fila.isin(status["tratados"]) & ~chaves_fila.isin(status["concluidos"])).sum())
+    fila = fila[~chaves_fila.isin(status["tratados"])]
     por_p = fila["PRIORIDADE"].value_counts().to_dict()
 
     hoje = date.today().isoformat()
@@ -135,6 +193,12 @@ def kpis(territorio: Optional[str] = None, sub_rsi: Optional[str] = None,
         "base_total": int(len(df)),
         "fila_total": int(len(fila)),
         "fila_p0": int(por_p.get("P0", 0)), "fila_p1": int(por_p.get("P1", 0)), "fila_p2": int(por_p.get("P2", 0)),
+        "fila_p0_total_bercario": p0_total,
+        "fila_p0_tratados": p0_tratados,
+        "fila_p0_concluidos": p0_tratados,  # compatibilidade
+        "fila_em_acompanhamento": em_acompanhamento,
+        "fila_p0_criticos_novamente": p0_novamente,
+        "regra_criticidade": "Dashboard Berçário · score ≥ 4 · janela aberta · sem churn · sem tratativa",
         "tratativas_total": len(trat),
         "tratativas_semana": len(trat_semana),
         "contato_efetivo": len(efetivo),
@@ -151,30 +215,41 @@ def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca:
          territorio: Optional[str] = None, sub_rsi: Optional[str] = None, cidade: Optional[str] = None,
          segmento: Optional[str] = None, finalizados: bool = False,
          limite: int = Query(200, ge=1, le=2000)):
-    df = _filtrar(data_loader.carregar(), territorio, sub_rsi, cidade, segmento)
-    df = df[df["NA_FILA"]]
+    base_total = data_loader.carregar()
+    df = _filtrar(base_total, territorio, sub_rsi, cidade, segmento)
+    todas_trat = tratativas_db.listar()
+    status = tratamento_status.calcular(base_total, todas_trat)
+    # Fila = berçário aberto + clientes já trabalhados (acompanhamento, concluídos,
+    # reabertos e críticos novamente), mesmo que a janela de 30 dias tenha fechado.
+    # Na busca por contrato/chave/cidade, procura na base inteira (respeitando os
+    # filtros de território), para encontrar também clientes fora da fila.
+    b = (busca or "").strip().upper()
+    if b:
+        df = df[_mascara_busca(df, b)]
+    else:
+        df = df[df["NA_FILA"] | df["CHV_CTR_IBGE"].astype(str).isin(status["ultimas"].keys())]
     if prioridade:
         df = df[df["PRIORIDADE"] == prioridade]
-    if busca:
-        b = busca.strip().upper()
-        df = df[df["CHV_CTR_IBGE"].str.contains(b, regex=False) | df["CIDADE"].str.contains(b, regex=False)]
+    if df.empty:
+        return {"total": 0, "exibidos": 0, "itens": []}
 
     # Seleciona a ocorrência mais recente de cada cliente.
-    ultimas_tratativas = {}
-    for t in tratativas_db.listar():
-        chave_t = str(t.get("chv_ctr_ibge") or "")
-        if not chave_t:
-            continue
-        atual = ultimas_tratativas.get(chave_t)
-        ordem_t = (str(t.get("registrado_em") or ""), int(t.get("id") or 0))
-        ordem_atual = (str(atual.get("registrado_em") or ""), int(atual.get("id") or 0)) if atual else ("", 0)
-        if atual is None or ordem_t >= ordem_atual:
-            ultimas_tratativas[chave_t] = t
+    ultimas_tratativas = status["ultimas"]
+    reabertos = status["reaberturas"]
 
     def dados_tratativa(chave):
         tratativa = ultimas_tratativas.get(str(chave))
+        reab = reabertos.get(str(chave))
+        info_reab = {
+            "reaberto": bool(reab),
+            "reaberturas": reab["total"] if reab else 0,
+            "reaberto_em": reab["reaberto_em"] if reab else None,
+            "dias_apos_conclusao": reab["dias_apos_conclusao"] if reab else None,
+            "critico_novamente": str(chave) in status["criticos_novamente"],
+            "eventos_novos": status["eventos_novos"].get(str(chave), []),
+        }
         if not tratativa:
-            return {"tratado": False, "finalizado": False, "acoes_tratativa": [], "sinal_tratativa": None}
+            return {"tratado": False, "finalizado": False, "acoes_tratativa": [], "sinal_tratativa": None, **info_reab}
         acoes = tratativa.get("acoes") or []
         if isinstance(acoes, str):
             try:
@@ -184,12 +259,15 @@ def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca:
                 acoes = [acoes]
         acoes = [str(a).strip() for a in acoes if str(a).strip()]
         data_retorno = str(tratativa.get("data_retorno") or "").strip()
-        finalizado = not data_retorno
+        finalizado = str(chave) in status["concluidos"]
         return {
+            **info_reab,
             "tratado": finalizado,
             "finalizado": finalizado,
             "acoes_tratativa": acoes,
-            "sinal_tratativa": "FINALIZADO" if finalizado else " · ".join(acoes) or "RETORNO AGENDADO",
+            "sinal_tratativa": "FINALIZADO" if finalizado else (
+                "CRÍTICO NOVAMENTE" if info_reab["critico_novamente"]
+                else "REABERTO" if not data_retorno else " · ".join(acoes) or "RETORNO AGENDADO"),
             "data_retorno_tratativa": data_retorno or None,
         }
 
@@ -197,10 +275,14 @@ def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca:
     # A aba FINALIZADOS contém clientes cuja tratativa mais recente não possui data de retorno.
     # Com data de retorno, o cliente permanece na fila para acompanhamento.
     sinais = {str(chave): dados_tratativa(chave) for chave in df["CHV_CTR_IBGE"].astype(str).tolist()}
-    mascara_finalizado = df["CHV_CTR_IBGE"].astype(str).map(lambda chave: sinais[chave]["finalizado"])
+    # astype(bool): com resultado vazio, uma máscara do tipo "object" faria o pandas
+    # selecionar colunas em vez de linhas (causa do erro KeyError: 'SCORE').
+    mascara_finalizado = df["CHV_CTR_IBGE"].astype(str).map(lambda chave: sinais[chave]["finalizado"]).astype(bool)
     df = df[mascara_finalizado] if finalizados else df[~mascara_finalizado]
 
     total = int(len(df))
+    if df.empty:
+        return {"total": 0, "exibidos": 0, "itens": []}
     df = df.sort_values(["SCORE", "DIA_VIDA"], ascending=[False, False]).head(limite)
     itens = []
     for r in df.to_dict("records"):
@@ -208,9 +290,10 @@ def fila(prioridade: Optional[str] = Query(None, pattern="^(P0|P1|P2)$"), busca:
         sinal = sinais.get(chave_r, dados_tratativa(chave_r))
         itens.append({
             "chave": chave_r, "chave_mascarada": _mascarar(chave_r),
-            "prioridade": r["PRIORIDADE"], "score": int(r["SCORE"]),
+            "prioridade": r["PRIORIDADE"], "score": int(r["SCORE"]) if pd.notna(r["SCORE"]) else 0,
             "cidade": r["CIDADE"], "territorio": r["TERRITORIO_RSI"], "sub_rsi": r["SUB_RSI"],
-            "data_d0": r["DATA_D0"].isoformat(), "dia_vida": int(r["DIA_VIDA"]),
+            "data_d0": r["DATA_D0"].isoformat() if r["DATA_D0"] is not None and pd.notna(r["DATA_D0"]) else None,
+            "dia_vida": int(r["DIA_VIDA"]) if pd.notna(r["DIA_VIDA"]) else 0,
             "chips": _chips(r), "jornada": r["JORNADA_30D"], **sinal,
         })
     assumidas = {d["chv_ctr_ibge"]: d for d in tratativas_db.listar_demandas_assumidas()}
@@ -296,6 +379,7 @@ class TratativaIn(BaseModel):
     agente: Optional[str] = None
     sentimento_inicio: Optional[int] = Field(None, ge=1, le=5)
     sentimento_fim: Optional[int] = Field(None, ge=1, le=5)
+    categorias: Optional[List[str]] = None
     causas: List[str] = []
     acoes: List[str] = []
     compromisso: Optional[str] = None
@@ -309,9 +393,158 @@ def criar_tratativa(t: TratativaIn):
         raise HTTPException(422, f"Resultado inválido. Use: {', '.join(RESULTADOS)}")
     if not (data_loader.carregar()["CHV_CTR_IBGE"] == t.chave).any():
         raise HTTPException(404, "Chave não encontrada na base.")
+    # Se o caso estava concluído, a nova tratativa indica que o cliente voltou.
+    # Registra a reabertura antes de gravar a nova tratativa (não faz nada se já estiver aberto).
+    # Cliente que voltou por "crítico novamente" não conta como reabertura (ele não procurou a operação).
+    try:
+        critico_novamente = str(t.chave) in tratamento_status.calcular()["criticos_novamente"]
+    except Exception:
+        critico_novamente = False
+    if not critico_novamente:
+        tratativas_db.registrar_reabertura(t.chave, "AUTOMATICO", motivo="Nova tratativa registrada após conclusão",
+                                           canal="Central", responsavel=(t.responsavel_tratamento or "").strip().upper() or None)
     criada = tratativas_db.inserir(t.model_dump() if hasattr(t, "model_dump") else t.dict())
     tratativas_db.liberar_demanda(t.chave, forcar=True)
+    # Toda tratativa guarda a foto dos contadores para detectar se o cliente ficar crítico de novo.
+    try:
+        tratamento_status.registrar_tratativa(t.chave, criada.get("id") if isinstance(criada, dict) else None)
+    except Exception as exc:
+        print(f"[AntiChurn] Foto de criticidade não registrada para {t.chave}: {exc}")
     return criada
+
+
+RESULTADOS_TENTATIVA = ["Não atendeu", "Caixa postal", "Ocupado", "Nº inválido"]
+CANAIS_TENTATIVA = ["WhatsApp", "Ligação", "SMS", "E-mail"]
+
+
+SEM_RESULTADO = "Sem retorno"  # usado quando a 2ª linha (resultado) fica vazia
+
+
+class TentativaIn(BaseModel):
+    resultado: Optional[str] = None
+    canal: Optional[str] = None
+    responsavel: Optional[str] = None
+    observacao: Optional[str] = None
+
+
+@app.get("/api/tentativas/{chave}")
+def listar_tentativas(chave: str):
+    itens = tratativas_db.listar_tentativas(chave)
+    return {"itens": itens, "maximo": tratativas_db.MAX_TENTATIVAS,
+            "sem_contato": len(itens) >= tratativas_db.MAX_TENTATIVAS}
+
+
+@app.post("/api/tentativas/{chave}", status_code=201)
+def registrar_tentativa(chave: str, t: TentativaIn):
+    # Resultado é opcional: vazio grava "Sem retorno" (ex.: mensagem enviada sem resposta).
+    t.resultado = (t.resultado or "").strip() or SEM_RESULTADO
+    if t.resultado not in RESULTADOS_TENTATIVA + [SEM_RESULTADO]:
+        raise HTTPException(422, f"Resultado inválido. Use: {', '.join(RESULTADOS_TENTATIVA)} ou deixe vazio")
+    if not t.responsavel:
+        raise HTTPException(422, "Selecione o responsável antes de registrar a tentativa.")
+    if t.canal and t.canal not in CANAIS_TENTATIVA:
+        raise HTTPException(422, f"Canal inválido. Use: {', '.join(CANAIS_TENTATIVA)}")
+    try:
+        return tratativas_db.registrar_tentativa(chave, t.resultado, t.responsavel.strip().upper(), t.observacao, t.canal)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@app.delete("/api/tentativas/{chave}/ultima")
+def desfazer_tentativa(chave: str):
+    if not tratativas_db.excluir_ultima_tentativa(chave):
+        raise HTTPException(404, "Nenhuma tentativa registrada para este cliente.")
+    return {"ok": True}
+
+
+CANAIS_REABERTURA = ["WhatsApp", "Ligação", "Loja", "E-mail", "Outro"]
+
+
+class ReaberturaIn(BaseModel):
+    motivo: str
+    canal: str
+    responsavel: Optional[str] = None
+    observacao: Optional[str] = None
+
+
+@app.get("/api/reaberturas")
+def listar_reaberturas(chave: Optional[str] = None):
+    return tratativas_db.listar_reaberturas(chave)
+
+
+@app.post("/api/reaberturas/{chave}", status_code=201)
+def reabrir_caso(chave: str, r: ReaberturaIn):
+    if r.canal not in CANAIS_REABERTURA:
+        raise HTTPException(422, f"Canal inválido. Use: {', '.join(CANAIS_REABERTURA)}")
+    if not r.motivo.strip():
+        raise HTTPException(422, "Informe o motivo do retorno do cliente.")
+    if not (r.responsavel or "").strip():
+        raise HTTPException(422, "Selecione quem está operando antes de reabrir o caso.")
+    reab = tratativas_db.registrar_reabertura(chave, "MANUAL", motivo=r.motivo.strip(), canal=r.canal,
+                                              responsavel=r.responsavel.strip().upper(), observacao=r.observacao)
+    if not reab:
+        raise HTTPException(409, "Este caso não está concluído ou já foi reaberto.")
+    return reab
+
+
+# ---------------- Relatório semanal ----------------
+def _data_semana(semana: Optional[str]) -> date:
+    if not semana:
+        return relatorio_semanal.segunda_da_semana(date.today())
+    try:
+        return relatorio_semanal.segunda_da_semana(date.fromisoformat(semana[:10]))
+    except ValueError:
+        raise HTTPException(422, "Data da semana inválida. Use AAAA-MM-DD.")
+
+
+def _escopo(territorio: Optional[str], responsavel: Optional[str]) -> str:
+    return f"T:{territorio or '*'}|R:{responsavel or '*'}"
+
+
+@app.get("/api/relatorio/fechamento")
+def relatorio_fechamento(inicio: Optional[str] = None, fim: Optional[str] = None, responsavel: Optional[str] = None,
+                         territorio: Optional[str] = None, cidade: Optional[str] = None):
+    """Fechamento detalhado caso a caso (por responsável e período)."""
+    try:
+        d_ini = date.fromisoformat(inicio[:10]) if inicio else date.today()
+        d_fim = date.fromisoformat(fim[:10]) if fim else d_ini
+    except ValueError:
+        raise HTTPException(422, "Datas inválidas. Use AAAA-MM-DD.")
+    if d_fim < d_ini:
+        d_ini, d_fim = d_fim, d_ini
+    try:
+        return fechamento.gerar(d_ini, d_fim, responsavel or None, territorio or None, cidade or None)
+    except Exception as exc:
+        raise HTTPException(500, f"Falha ao gerar o fechamento: {exc}")
+
+
+@app.get("/api/relatorio/semanal")
+def relatorio_semanal_dados(semana: Optional[str] = None, territorio: Optional[str] = None,
+                            responsavel: Optional[str] = None):
+    inicio = _data_semana(semana)
+    try:
+        dados = relatorio_semanal.gerar(inicio, territorio or None, responsavel or None)
+    except Exception as exc:
+        raise HTTPException(500, f"Falha ao gerar o relatório semanal: {exc}")
+    escopo = _escopo(territorio, responsavel)
+    dados["analise"] = tratativas_db.obter_analise_semanal(dados["periodo"]["inicio"], escopo)
+    dados["analise_anterior"] = tratativas_db.obter_analise_semanal(dados["periodo"]["anterior_inicio"], escopo)
+    return dados
+
+
+class AnaliseSemanalIn(BaseModel):
+    conteudo: dict
+    atualizado_por: Optional[str] = None
+    territorio: Optional[str] = None
+    responsavel: Optional[str] = None
+
+
+@app.put("/api/relatorio/semanal/{semana}")
+def salvar_relatorio_semanal(semana: str, a: AnaliseSemanalIn):
+    inicio = _data_semana(semana)
+    return tratativas_db.salvar_analise_semanal(inicio.isoformat(), a.conteudo,
+                                                (a.atualizado_por or "").strip().upper() or None,
+                                                _escopo(a.territorio, a.responsavel))
 
 
 @app.get("/api/tratativas")
