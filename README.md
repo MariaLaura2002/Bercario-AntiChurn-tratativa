@@ -41,13 +41,13 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned   # só se o PowerShell bloq
 ```powershell
 cd C:\caminho\AntiChurn\backend
 .\.venv\Scripts\Activate.ps1
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8007 --reload
 ```
 - OK quando aparecer `Application startup complete.` (leva ~10–20 s, lendo o Excel).
-- Testar: http://127.0.0.1:8000/api/health · documentação: http://127.0.0.1:8000/docs
+- Testar: http://127.0.0.1:8007/api/health · documentação: http://127.0.0.1:8007/docs
 - Encerrar: `Ctrl + C`. Reiniciar: seta ↑ + Enter. Com `--reload`, salvar um `.py` reinicia sozinho.
-- Erro: o traceback aparece nesta janela. `Address already in use` = porta 8000 ocupada
-  (`Get-NetTCPConnection -LocalPort 8000` para ver quem usa).
+- Erro: o traceback aparece nesta janela. `Address already in use` = porta 8007 ocupada
+  (`Get-NetTCPConnection -LocalPort 8007` para ver quem usa).
 
 ## PowerShell 2 — React
 ```powershell
@@ -55,7 +55,7 @@ cd C:\caminho\AntiChurn\frontend
 npm install      # só na 1ª vez ou quando mudar package.json
 npm run dev
 ```
-Abrir http://localhost:5173
+Abrir http://localhost:5176
 
 ## Juntos
 ```powershell
@@ -76,7 +76,7 @@ Abrir http://localhost:5173
 
 ## Atualizar a base
 Substitua `backend/data/tbl_antichurn.xlsx` (mesmo nome e colunas). A API percebe o arquivo novo
-na próxima chamada, ou force com `Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/recarregar`.
+na próxima chamada, ou force com `Invoke-RestMethod -Method Post http://127.0.0.1:8007/api/recarregar`.
 
 ## ⚠ A CONFIRMAR
 - **Score, P0/P1/P2 e entrada na fila não existem na base** — regra provisória em `backend/app/regras.py`.
