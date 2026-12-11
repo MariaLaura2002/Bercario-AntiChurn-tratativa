@@ -6,6 +6,14 @@ import GuiaAcolher from './GuiaAcolher.jsx'
 
 const COR = { t: 'var(--cy)', f: 'var(--am)', k: 'var(--vi)', o: 'var(--gr)' }
 const br = (d) => (d ? d.split('-').reverse().join('/') : '–')
+// CD_OPERADORA vem da tbl_antichurn. Números com casas decimais (ex.: 123.0) viram inteiros.
+const operadora = (v) => {
+  if (v === null || v === undefined || String(v).trim() === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) && Number.isInteger(n) ? String(n) : String(v).trim()
+}
+const OPERADORA_STYLE = { display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 10, padding: '3px 10px', border: '1px solid rgba(63,181,214,.55)', borderRadius: 5, background: 'rgba(63,181,214,.12)', color: 'var(--cy)', font: '800 13px var(--mono)', letterSpacing: '.05em', verticalAlign: 'middle' }
+const OPERADORA_VAZIA_STYLE = { ...OPERADORA_STYLE, borderColor: 'var(--line)', background: 'var(--chip)', color: 'var(--mut)', fontWeight: 600 }
 
 export default function Cliente360({ chave, versao }) {
   const { data: c, loading, error, recarregar } = useApi(
@@ -17,12 +25,18 @@ export default function Cliente360({ chave, versao }) {
   if (loading && !c) return <div className="card">{titulo}<Carregando /></div>
   if (!c) return null
   const r = c.registro
+  const cdOperadora = operadora(r.CD_OPERADORA)
 
   return (
     <div className="card">
       {titulo}
       <div className="hero">
-        <div><h2>Contrato {c.contrato || r.CONTRATO || '–'}</h2>
+        <div><h2>
+            {cdOperadora
+              ? <span style={OPERADORA_STYLE} title="Código da operadora (CD_OPERADORA)">OPERADORA {cdOperadora}</span>
+              : <span style={OPERADORA_VAZIA_STYLE} title="CD_OPERADORA vazio na base">OPERADORA NÃO INFORMADA</span>}
+            Contrato {c.contrato || r.CONTRATO || '–'}
+          </h2>
             <div className="meta mono">Chave {c.chave_mascarada}</div>
           <div className="meta">{r.CIDADE} · {r.TERRITORIO_RSI} · SUB {r.SUB_RSI} · {r.SEGMENTO_PORTE} · D0 {br(r.DATA_D0)} · corte {br(r.DATA_CORTE_30D)} · <b style={{ color: 'var(--tx)' }}>dia de vida D+{c.dia_vida} de 30</b></div>
           <div className="chips">{c.chips.map((x) => <span key={x[1]} className={`c ${x[0]}`}>{x[1]}</span>)}

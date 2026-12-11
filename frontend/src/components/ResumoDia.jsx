@@ -34,27 +34,52 @@ const consolidar = (itens) => {
 const variacao = (atual, anterior) => anterior ? ((atual - anterior) / anterior) * 100 : atual ? 100 : 0
 const variacaoTxt = (atual, anterior) => `${variacao(atual, anterior) >= 0 ? '+' : ''}${variacao(atual, anterior).toFixed(1).replace('.', ',')}%`
 
-function Kpi({ titulo, valor, detalhe, atual, anterior, tom = 'azul' }) {
+function Kpi({ titulo, valor, detalhe, atual, anterior, tom = 'azul', comparar = true }) {
   const v = variacao(atual, anterior)
-  return <div className={`card dash-kpi ${tom}`}><div className="dash-kpi-head"><span>{titulo}</span><i /></div><b>{valor}</b><div className="dash-kpi-foot"><small>{detalhe}</small><em className={v >= 0 ? 'up' : 'down'}>{variacaoTxt(atual, anterior)} vs. dia anterior</em></div></div>
+  return <div className={`card dash-kpi ${tom}`}><div className="dash-kpi-head"><span>{titulo}</span><i /></div><b>{valor}</b><div className="dash-kpi-foot"><small>{detalhe}</small>{comparar && <em className={v >= 0 ? 'up' : 'down'}>{variacaoTxt(atual, anterior)} vs. dia anterior</em>}</div></div>
 }
 
 export default function ResumoDia({ versao = 0, onAvisar }) {
   const [data, setData] = useState(hojeLocal())
+  const [todoPeriodo, setTodoPeriodo] = useState(false)
   const [responsavel, setResponsavel] = useState('')
   const [registros, setRegistros] = useState([])
+  const [reaberturas, setReaberturas] = useState([])
   const [loading, setLoading] = useState(true)
   const [erro, setErro] = useState('')
   const [copiado, setCopiado] = useState(false)
   const [calendarioAberto, setCalendarioAberto] = useState(false)
   const [mesCalendario, setMesCalendario] = useState(() => { const d = new Date(`${hojeLocal()}T12:00:00`); return new Date(d.getFullYear(), d.getMonth(), 1) })
 
-  const carregar = async () => { setLoading(true); setErro(''); try { setRegistros(await api.tratativas()) } catch (e) { setErro(e.message || 'Não foi possível carregar as tratativas.') } finally { setLoading(false) } }
+  const carregarReaberturas = async () => {
+    try {
+      const resp = await fetch('/api/reaberturas')
+      setReaberturas(resp.ok ? await resp.json() : [])
+    } catch { setReaberturas([]) }
+  }
+  const carregar = async () => { setLoading(true); setErro(''); try { setRegistros(await api.tratativas()); await carregarReaberturas() } catch (e) { setErro(e.message || 'Não foi possível carregar as tratativas.') } finally { setLoading(false) } }
   useEffect(() => { carregar() }, [versao])
 
-  const filtrar = (d) => registros.filter((x) => dataRegistro(x) === d && (!responsavel || x.responsavel_tratamento === responsavel))
-  const dia = useMemo(() => filtrar(data), [registros, data, responsavel])
-  const anterior = useMemo(() => filtrar(diaAnterior(data)), [registros, data, responsavel])
+  const filtrar = (d) => registros.filter((x) => (d === null || dataRegistro(x) === d) && (!responsavel || x.responsavel_tratamento === responsavel))
+  const dia = useMemo(() => filtrar(todoPeriodo ? null : data), [registros, data, responsavel, todoPeriodo])
+  const anterior = useMemo(() => todoPeriodo ? [] : filtrar(diaAnterior(data)), [registros, data, responsavel, todoPeriodo])
+  const datasRegistros = useMemo(() => registros.filter((x) => !responsavel || x.responsavel_tratamento === responsavel).map(dataRegistro).filter(Boolean).sort(), [registros, responsavel])
+  const rotuloPeriodo = todoPeriodo
+    ? (datasRegistros.length ? `${formatoData(datasRegistros[0])} a ${formatoData(datasRegistros[datasRegistros.length - 1])}` : 'todo o período')
+    : formatoData(data)
+  const diasComRegistro = new Set(datasRegistros).size
+  const filtrarReab = (d) => reaberturas.filter((x) => (d === null || String(x.reaberto_em || '').slice(0, 10) === d) && (!responsavel || x.responsavel === responsavel))
+  const reabDia = useMemo(() => filtrarReab(todoPeriodo ? null : data), [reaberturas, data, responsavel, todoPeriodo])
+  const reabAnterior = useMemo(() => todoPeriodo ? [] : filtrarReab(diaAnterior(data)), [reaberturas, data, responsavel, todoPeriodo])
+  const diasReab = reabDia.map((x) => Number(x.dias_apos_conclusao)).filter((n) => Number.isFinite(n))
+  const mediaDiasReab = diasReab.length ? diasReab.reduce((s, n) => s + n, 0) / diasReab.length : null
+  // Taxa de reabertura: clientes que voltaram ÷ clientes que tiveram caso concluído (visão acumulada).
+  const clientesConcluidos = new Set(registros.filter((x) => !String(x.data_retorno || '').trim() && (!responsavel || x.responsavel_tratamento === responsavel)).map((x) => String(x.chv_ctr_ibge)))
+  const clientesReabertos = new Set(reaberturas.filter((x) => !responsavel || x.responsavel === responsavel).map((x) => String(x.chv_ctr_ibge)))
+  const taxaReabertura = pctTxt(clientesReabertos.size, clientesConcluidos.size)
+  const detalheReab = todoPeriodo
+    ? `${taxaReabertura} dos clientes concluídos${mediaDiasReab !== null ? ` · média ${mediaDiasReab.toFixed(1).replace('.', ',')} dia(s)` : ''}`
+    : (mediaDiasReab !== null ? `média ${mediaDiasReab.toFixed(1).replace('.', ',')} dia(s) após conclusão` : 'retornos após conclusão')
   const resumo = useMemo(() => consolidar(dia), [dia])
   const resumoAnterior = useMemo(() => consolidar(anterior), [anterior])
   const top = (arr, limite = 3) => arr.slice(0, limite).map(([nome, qtd]) => `${nome} (${qtd})`).join(', ') || 'sem registros'
@@ -85,13 +110,14 @@ export default function ResumoDia({ versao = 0, onAvisar }) {
   const oportunidades = [
     resumo.encerradosSemContato > 0 && `${resumo.encerradosSemContato} tratativa(s) foram encerradas sem contato efetivo. Vale avaliar nova tentativa ou uma regra específica para esses casos.`,
     resumo.retornos > 0 && `${resumo.retornos} tratativa(s) seguem em acompanhamento com data de retorno.`,
-    resumo.causas[0] && `${resumo.causas[0][0]} lidera as causas do dia, com ${resumo.causas[0][1]} ocorrência(s), indicando tema prioritário para atuação preventiva.`,
+    resumo.causas[0] && `${resumo.causas[0][0]} lidera as causas ${todoPeriodo ? 'do período' : 'do dia'}, com ${resumo.causas[0][1]} ocorrência(s), indicando tema prioritário para atuação preventiva.`,
     resumo.acoes[0] && `${resumo.acoes[0][0]} foi a ação mais aplicada, com ${resumo.acoes[0][1]} registro(s).`,
+    reabDia.length > 0 && `${reabDia.length} cliente(s) voltaram após o caso ser concluído${mediaDiasReab !== null ? `, em média ${mediaDiasReab.toFixed(1).replace('.', ',')} dia(s) depois` : ''}. Vale revisar se a solução foi efetiva nesses casos.`,
     basePequena && `O recorte possui ${resumo.total} tratativa(s). O resultado é indicativo e ainda não representa uma tendência consolidada.`,
   ].filter(Boolean)
 
-  const assunto = `Fechamento diário das tratativas | ${formatoData(data)}`
-  const textoEmail = `Piloto Berçário AntiChurn – Fechamento de ${formatoData(data)}
+  const assunto = todoPeriodo ? `Consolidado das tratativas | ${rotuloPeriodo}` : `Fechamento diário das tratativas | ${formatoData(data)}`
+  const textoEmail = `Piloto Berçário AntiChurn – ${todoPeriodo ? `Consolidado de ${rotuloPeriodo} (${diasComRegistro} dia(s) com registro)` : `Fechamento de ${formatoData(data)}`}
 
 No recorte analisado, o piloto registrou ${resumo.total} tratativas${responsavel ? ` sob responsabilidade de ${responsavel}` : ''}, com ${resumo.efetivos} contatos efetivos (${pctTxt(resumo.efetivos, resumo.total)}). Foram encerradas ${resumo.finalizados} tratativas sem agendamento de retorno (${taxaEncerramento.toFixed(1).replace('.', ',')}%), sendo ${resumo.encerradosComContato} com contato efetivo e ${resumo.encerradosSemContato} sem contato.
 
@@ -101,6 +127,7 @@ Evidências do piloto:
 • ${responsaveisAtivos} responsável(is) ativo(s), com média de ${mediaPorResponsavel.toFixed(1).replace('.', ',')} tratativas por responsável;
 • ${resumo.encerradosComContato} encerramento(s) após contato efetivo;
 • ${resumo.retornos} caso(s) mantido(s) em acompanhamento com data de retorno;
+• ${reabDia.length} caso(s) reaberto(s) após conclusão (taxa acumulada de reabertura: ${taxaReabertura});
 • ${resumo.inicio ? `evolução média do sentimento de ${resumo.inicio.toFixed(1).replace('.', ',')} para ${resumo.fim.toFixed(1).replace('.', ',')} (${ganhoSentimento >= 0 ? '+' : ''}${ganhoSentimento.toFixed(1).replace('.', ',')} ponto);` : 'avaliação de sentimento ainda sem volume suficiente;'}
 • principais causas: ${top(resumo.causas)};
 • principais ações: ${top(resumo.acoes)}.
@@ -108,7 +135,7 @@ Evidências do piloto:
 Oportunidades observadas:
 ${oportunidades.length ? oportunidades.map((x) => `• ${x}`).join('\n') : '• Nenhum ponto crítico identificado no recorte.'}
 
-O piloto já permite centralizar a atuação, dar visibilidade às pendências, evitar sobreposição de atendimento e transformar as tratativas em indicadores objetivos para decisão. Os resultados devem ser acompanhados ao longo de mais dias para consolidar tendência e medir evolução com uma base maior.`
+O piloto já permite centralizar a atuação, dar visibilidade às pendências, evitar sobreposição de atendimento e transformar as tratativas em indicadores objetivos para decisão. ${todoPeriodo ? 'A visão consolidada permite acompanhar a evolução do piloto desde o início; os resultados devem seguir sendo monitorados' : 'Os resultados devem ser acompanhados ao longo de mais dias'} para consolidar tendência e medir evolução com uma base maior.`
   const copiar = async (texto, msg) => { await navigator.clipboard.writeText(texto); setCopiado(true); onAvisar?.(msg); setTimeout(() => setCopiado(false), 1800) }
   const diasCalendario = useMemo(() => {
     const ano = mesCalendario.getFullYear(), mes = mesCalendario.getMonth()
@@ -120,7 +147,7 @@ O piloto já permite centralizar a atuação, dar visibilidade às pendências, 
   }, [mesCalendario])
   const selecionarData = (d) => {
     const local = new Date(d); local.setMinutes(local.getMinutes() - local.getTimezoneOffset())
-    setData(local.toISOString().slice(0, 10)); setCalendarioAberto(false)
+    setData(local.toISOString().slice(0, 10)); setTodoPeriodo(false); setCalendarioAberto(false)
   }
   const abrirCalendario = () => {
     const atual = new Date(`${data}T12:00:00`)
@@ -128,15 +155,15 @@ O piloto já permite centralizar a atuação, dar visibilidade às pendências, 
   }
 
   return <section className="dash-resumo">
-    <div className="card dash-header"><div><span>PAINEL OPERACIONAL</span><h2>Fechamento diário das tratativas</h2><p>Indicadores, tendências e recorte pronto para comunicação.</p></div><div className="dash-filtros"><label className="dash-date-filter"><span>PERÍODO DO FECHAMENTO</span><div className="dash-date-wrap"><button type="button" className={`dash-date-control ${calendarioAberto ? 'open' : ''}`} onClick={abrirCalendario}><span className="dash-calendar" aria-hidden="true">▣</span><b>{formatoData(data)}</b><em>⌄</em></button>{calendarioAberto && <div className="mini-calendar"><div className="mini-calendar-head"><button type="button" onClick={() => setMesCalendario(new Date(mesCalendario.getFullYear(), mesCalendario.getMonth() - 1, 1))}>‹</button><b>{mesCalendario.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}</b><button type="button" onClick={() => setMesCalendario(new Date(mesCalendario.getFullYear(), mesCalendario.getMonth() + 1, 1))}>›</button></div><div className="mini-calendar-week">{['DOM','SEG','TER','QUA','QUI','SEX','SÁB'].map((d) => <span key={d}>{d}</span>)}</div><div className="mini-calendar-days">{diasCalendario.map((d, i) => d ? <button type="button" key={d.toISOString()} className={data === (() => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0,10) })() ? 'selected' : ''} onClick={() => selecionarData(d)}>{d.getDate()}</button> : <i key={`v-${i}`} />)}</div><button type="button" className="mini-calendar-today" onClick={() => selecionarData(new Date())}>HOJE</button></div>}</div></label><label><span>RESPONSÁVEL</span><select value={responsavel} onChange={(e) => setResponsavel(e.target.value)}><option value="">TODOS</option>{RESPONSAVEIS.map((n) => <option key={n}>{n}</option>)}</select></label><button className="btn" onClick={carregar}>ATUALIZAR</button></div></div>
+    <div className="card dash-header"><div><span>PAINEL OPERACIONAL</span><h2>{todoPeriodo ? 'Consolidado de todo o período' : 'Fechamento diário das tratativas'}</h2><p>Indicadores, tendências e recorte pronto para comunicação.</p></div><div className="dash-filtros"><label className="dash-date-filter"><span>PERÍODO DO FECHAMENTO</span><div className="dash-date-wrap"><button type="button" className={`dash-date-control ${calendarioAberto ? 'open' : ''}`} onClick={abrirCalendario}><span className="dash-calendar" aria-hidden="true">▣</span><b>{todoPeriodo ? 'TODO O PERÍODO' : formatoData(data)}</b><em>⌄</em></button>{calendarioAberto && <div className="mini-calendar"><div className="mini-calendar-head"><button type="button" onClick={() => setMesCalendario(new Date(mesCalendario.getFullYear(), mesCalendario.getMonth() - 1, 1))}>‹</button><b>{mesCalendario.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}</b><button type="button" onClick={() => setMesCalendario(new Date(mesCalendario.getFullYear(), mesCalendario.getMonth() + 1, 1))}>›</button></div><div className="mini-calendar-week">{['DOM','SEG','TER','QUA','QUI','SEX','SÁB'].map((d) => <span key={d}>{d}</span>)}</div><div className="mini-calendar-days">{diasCalendario.map((d, i) => d ? <button type="button" key={d.toISOString()} className={!todoPeriodo && data === (() => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0,10) })() ? 'selected' : ''} onClick={() => selecionarData(d)}>{d.getDate()}</button> : <i key={`v-${i}`} />)}</div><div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}><button type="button" className="mini-calendar-today" onClick={() => selecionarData(new Date())}>HOJE</button><button type="button" className={`mini-calendar-today ${todoPeriodo ? 'selected' : ''}`} onClick={() => { setTodoPeriodo(true); setCalendarioAberto(false) }}>TODO O PERÍODO</button></div></div>}</div></label><label><span>RESPONSÁVEL</span><select value={responsavel} onChange={(e) => setResponsavel(e.target.value)}><option value="">TODOS</option>{RESPONSAVEIS.map((n) => <option key={n}>{n}</option>)}</select></label><button className="btn" onClick={carregar}>ATUALIZAR</button></div></div>
     {loading && <div className="card estado">Carregando dashboard...</div>}
     {erro && <div className="card estado erro">{erro}<button className="btn" onClick={carregar}>TENTAR NOVAMENTE</button></div>}
     {!loading && !erro && <>
-      <div className="dash-kpis"><Kpi titulo="TRATATIVAS" valor={resumo.total} detalhe="registros no dia" atual={resumo.total} anterior={resumoAnterior.total}/><Kpi titulo="CONTATO EFETIVO" valor={pctTxt(resumo.efetivos, resumo.total)} detalhe={`${resumo.efetivos} contatos`} atual={resumo.efetivos} anterior={resumoAnterior.efetivos} tom="verde"/><Kpi titulo="SEM SUCESSO" valor={resumo.semSucesso} detalhe={pctTxt(resumo.semSucesso, resumo.total)} atual={resumo.semSucesso} anterior={resumoAnterior.semSucesso} tom="amarelo"/><Kpi titulo="ENCERRADOS SEM RETORNO" valor={resumo.finalizados} detalhe={pctTxt(resumo.finalizados, resumo.total)} atual={resumo.finalizados} anterior={resumoAnterior.finalizados} tom="roxo"/><Kpi titulo="RETORNOS" valor={resumo.retornos} detalhe="solicitados/agendados" atual={resumo.retornos} anterior={resumoAnterior.retornos} tom="ciano"/><Kpi titulo="SENTIMENTO" valor={resumo.inicio ? `${resumo.inicio.toFixed(1)} → ${resumo.fim.toFixed(1)}` : '–'} detalhe={resumo.inicio ? `${resumo.fim - resumo.inicio >= 0 ? '+' : ''}${(resumo.fim - resumo.inicio).toFixed(1)} ponto` : 'sem avaliação'} atual={resumo.fim} anterior={resumoAnterior.fim} tom="rosa"/></div>
+      <div className="dash-kpis"><Kpi titulo="TRATATIVAS" valor={resumo.total} detalhe={todoPeriodo ? `${diasComRegistro} dia(s) com registro` : 'registros no dia'} atual={resumo.total} anterior={resumoAnterior.total} comparar={!todoPeriodo}/><Kpi titulo="CONTATO EFETIVO" valor={pctTxt(resumo.efetivos, resumo.total)} detalhe={`${resumo.efetivos} contatos`} atual={resumo.efetivos} anterior={resumoAnterior.efetivos} tom="verde" comparar={!todoPeriodo}/><Kpi titulo="SEM SUCESSO" valor={resumo.semSucesso} detalhe={pctTxt(resumo.semSucesso, resumo.total)} atual={resumo.semSucesso} anterior={resumoAnterior.semSucesso} tom="amarelo" comparar={!todoPeriodo}/><Kpi titulo="ENCERRADOS SEM RETORNO" valor={resumo.finalizados} detalhe={pctTxt(resumo.finalizados, resumo.total)} atual={resumo.finalizados} anterior={resumoAnterior.finalizados} tom="roxo" comparar={!todoPeriodo}/><Kpi titulo="RETORNOS" valor={resumo.retornos} detalhe="solicitados/agendados" atual={resumo.retornos} anterior={resumoAnterior.retornos} tom="ciano" comparar={!todoPeriodo}/><Kpi titulo="SENTIMENTO" valor={resumo.inicio ? `${resumo.inicio.toFixed(1)} → ${resumo.fim.toFixed(1)}` : '–'} detalhe={resumo.inicio ? `${resumo.fim - resumo.inicio >= 0 ? '+' : ''}${(resumo.fim - resumo.inicio).toFixed(1)} ponto` : 'sem avaliação'} atual={resumo.fim} anterior={resumoAnterior.fim} tom="rosa" comparar={!todoPeriodo}/><Kpi titulo="CASOS REABERTOS" valor={reabDia.length} detalhe={detalheReab} atual={reabDia.length} anterior={reabAnterior.length} tom="laranja" comparar={!todoPeriodo}/></div>
 
       <div className="dash-main dash-main-clean">
         <div className="card dash-performance">
-          <div className="dash-title"><div><span>VISÃO DO FECHAMENTO</span><b>Leitura consolidada do dia selecionado</b></div></div>
+          <div className="dash-title"><div><span>VISÃO DO FECHAMENTO</span><b>{todoPeriodo ? `Leitura consolidada de ${rotuloPeriodo}` : 'Leitura consolidada do dia selecionado'}</b></div></div>
           <div className="dash-performance-grid">
             <div><span>CONTATO EFETIVO</span><b>{pctTxt(resumo.efetivos, resumo.total)}</b><i><em style={{width: pctTxt(resumo.efetivos, resumo.total)}} /></i><small>{resumo.efetivos} de {resumo.total} tratativas</small></div>
             <div><span>ENCERRAMENTO NO CICLO</span><b>{pctTxt(resumo.finalizados, resumo.total)}</b><i><em style={{width: pctTxt(resumo.finalizados, resumo.total)}} /></i><small>{resumo.finalizados} sem retorno agendado, sendo {resumo.encerradosComContato} com contato efetivo</small></div>

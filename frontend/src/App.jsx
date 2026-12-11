@@ -5,9 +5,8 @@ import Fila from './components/Fila.jsx'
 import Cliente360 from './components/Cliente360.jsx'
 import RegistroTratativa from './components/RegistroTratativa.jsx'
 import HistoricoTratativas from './components/HistoricoTratativas.jsx'
-import Casos from './components/Casos.jsx'
-import ResumoDia from './components/ResumoDia.jsx'
 import DashboardBercario from './components/DashboardBercario.jsx'
+import RelatorioSemanal from './components/RelatorioSemanal.jsx'
 import Toast from './components/Toast.jsx'
 import { api } from './services/api.js'
 import { useApi } from './hooks/useApi.js'
@@ -49,10 +48,9 @@ export default function App() {
 
       <nav className="telas" aria-label="Navegação principal">
         <button type="button" className={`btn ${tela === 'operacao' ? 'red' : ''}`} onClick={() => abrirTela('operacao')}>CENTRAL</button>
-        <button type="button" className={`btn ${tela === 'casos' ? 'red' : ''}`} onClick={() => abrirTela('casos')}>CASOS</button>
         <button type="button" className={`btn ${tela === 'historico' ? 'red' : ''}`} onClick={() => abrirTela('historico')}>HISTÓRICO DE CONTATOS</button>
         <button type="button" className={`btn finalizados-topo ${tela === 'finalizados' ? 'on' : ''}`} onClick={() => abrirTela('finalizados')}>FINALIZADOS</button>
-        <button type="button" className={`btn resumo-topo-btn ${tela === 'resumo' ? 'on' : ''}`} onClick={() => abrirTela('resumo')}>RESUMO DO DIA</button>
+        <button type="button" className={`btn relatorio-topo-btn ${tela === 'relatorio' || tela === 'resumo' ? 'on' : ''}`} onClick={() => abrirTela('relatorio')}>RELATÓRIO SEMANAL</button>
         <button type="button" className={`btn dashboard-topo-btn ${tela === 'dashboard' ? 'on' : ''}`} onClick={() => abrirTela('dashboard')}>DASHBOARD BERÇÁRIO</button>
       </nav>
 
@@ -67,9 +65,9 @@ export default function App() {
         <Cliente360 chave={chave} versao={versao} />
       </section>}
 
-      {tela === 'resumo' && <ResumoDia versao={versao} onAvisar={avisar} />}
       {tela === 'dashboard' && <DashboardBercario />}
-      {tela === 'casos' && <Casos chaveSelecionada={chave} onAvisar={avisar} />}
+      {/* O Resumo do Dia foi incorporado ao Relatório Semanal (visão "RESUMO DO DIA"). */}
+      {(tela === 'relatorio' || tela === 'resumo') && <RelatorioSemanal territorio={territorio} versao={versao} onAvisar={avisar} />}
       {tela === 'historico' && <HistoricoTratativas versao={versao} onSelecionarCliente={(cliente) => { setChave(cliente); setTela('operacao') }} />}
 
       <div className="foot">BERÇÁRIO ANTICHURN · CENTRAL DE TRATATIVAS · Planejamento e Performance Comercial · M.I.S · São Paulo Interior</div>
