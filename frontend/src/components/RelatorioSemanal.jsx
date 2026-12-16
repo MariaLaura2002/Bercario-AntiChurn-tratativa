@@ -1,533 +1,554 @@
-import { useEffect, useMemo, useState } from 'react'
-import FechamentoResponsavel from './FechamentoResponsavel.jsx'
-import ResumoDia from './ResumoDia.jsx'
+// RelatorioSemanal.jsx · Berçário AntiChurn
+// Relatório semanal enxuto + e-mail executivo (somente casos críticos: sentimento final <= 3).
+// Rota do backend (main.py, linha 521): GET /api/relatorio/semanal?inicio=AAAA-MM-DD[&responsavel][&territorio]
+// Estrutura usada: periodo, base, indicadores.{semana,anterior,acumulado}, tendencia, diagnostico.{causas,causa_acao},
+//                  avaliacoes_criticas, orientacao_app, insights, equipe, amostra_pequena.
 
-const RESPONSAVEIS = ['MARIA LAURA DA SILVA DO PRADO', 'ROBERTA VIEIRA RUBIN', 'GABRIELA GARCIA']
-const STATUS_PILOTO = [
-  { id: 'verde', rotulo: 'NO RUMO' },
-  { id: 'amarelo', rotulo: 'ATENÇÃO' },
-  { id: 'vermelho', rotulo: 'CRÍTICO' },
-]
-const STATUS_ACAO = ['Não iniciada', 'Em andamento', 'Concluída', 'Cancelada']
-const NIVEL = { positivo: 'POSITIVO', atencao: 'ATENÇÃO', critico: 'CRÍTICO', info: 'LEITURA' }
+import { useCallback, useEffect, useMemo, useState } from 'react'
+
+const API = ((import.meta.env && import.meta.env.VITE_API_URL) || '').replace(/\/$/, '')
+const ROTA_RELATORIO = '/api/relatorio/semanal'
+const AMOSTRA_MINIMA = 30
+const ASSINATURA = 'Maria Laura'
 
 // ------------------------------------------------------------------ utilidades
-const iso = (d) => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0, 10) }
-const segunda = (dataIso) => { const d = new Date(`${dataIso}T12:00:00`); const dia = (d.getDay() + 6) % 7; d.setDate(d.getDate() - dia); return iso(d) }
-const somaDias = (dataIso, n) => { const d = new Date(`${dataIso}T12:00:00`); d.setDate(d.getDate() + n); return iso(d) }
-const br = (dataIso) => dataIso ? new Date(`${String(dataIso).slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR') : '–'
-const brHora = (v) => { if (!v) return '–'; const d = new Date(v); return Number.isNaN(d.getTime()) ? v : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }
-const num = (v, casas = 0) => v === null || v === undefined ? '–' : Number(v).toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: casas })
-const pct = (v) => v === null || v === undefined ? '–' : `${num(v, 1)}%`
-const sinal = (v, casas = 1) => v === null || v === undefined ? '–' : `${v > 0 ? '+' : ''}${num(v, casas)}`
-const novaAcao = () => ({ id: Math.random().toString(36).slice(2), acao: '', origem: '', responsavel: '', prazo: '', indicador: '', status: 'Não iniciada' })
-const conteudoVazio = () => ({ status: '', resumo: '', decisoes: '', aprendizados: {}, plano: [], observacoes: '' })
-const csvCelula = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
-
-// Definição do painel: [chave, rótulo, tipo de formatação, melhor quando, fórmula]
-const PAINEL = [
-  ['VOLUME E COBERTURA', [
-    ['tratativas', 'Tratativas registradas', 'n', 'alto', 'Registros no histórico no período'],
-    ['clientes', 'Clientes únicos tratados', 'n', 'alto', 'Chaves distintas com tratativa'],
-    ['clientes_p0_tratados', 'Clientes P0 tratados', 'n', 'alto', 'Clientes tratados com prioridade P0 na base'],
-    ['responsaveis', 'Responsáveis ativos', 'n', null, 'Pessoas com ao menos uma tratativa'],
-    ['dias_d0_primeiro_contato_mediana', 'Dias do D0 ao 1º atendimento (mediana)', 'd1', 'baixo', 'Mediana de dias entre a ativação e a 1ª tratativa'],
-  ]],
-  ['CONTACTABILIDADE', [
-    ['contato_efetivo_pct', 'Contato efetivo', 'p', 'alto', 'Tratativas com titular ou terceiro ÷ tratativas'],
-    ['sem_sucesso', 'Tratativas sem sucesso', 'n', 'baixo', 'Não atendeu ou número inválido'],
-    ['tentativas', 'Tentativas registradas', 'n', null, 'Etapas 1ª, 2ª e 3ª registradas no período'],
-    ['tentativas_por_cliente', 'Tentativas por cliente', 'd1', 'baixo', 'Tentativas ÷ clientes com tentativa'],
-    ['sem_contato_3', 'Sem contato após 3 tentativas', 'n', 'baixo', 'Clientes com 3 tentativas e nenhum contato efetivo'],
-  ]],
-  ['CONCLUSÃO E REABERTURA', [
-    ['concluidas_com_contato_pct', 'Concluídas com contato efetivo', 'p', 'alto', 'Sem data de retorno e com contato ÷ tratativas'],
-    ['concluidas_sem_contato_pct', 'Concluídas sem contato', 'p', 'baixo', 'Sem data de retorno e sem contato ÷ tratativas (não é resolução)'],
-    ['em_acompanhamento', 'Em acompanhamento', 'n', null, 'Tratativas com data de retorno'],
-    ['reaberturas', 'Casos reabertos', 'n', 'baixo', 'Clientes que voltaram após a conclusão'],
-    ['reabertura_dias_media', 'Dias até a reabertura (média)', 'd1', 'alto', 'Média de dias entre conclusão e retorno'],
-    ['taxa_reabertura_acum_pct', 'Taxa de reabertura acumulada', 'p', 'baixo', 'Clientes reabertos ÷ clientes com caso concluído até o fim do período'],
-  ]],
-  ['EXPERIÊNCIA E RETENÇÃO', [
-    ['sentimento_inicio', 'Sentimento no início (1–5)', 'd1', 'alto', 'Média, apenas tratativas com início e fim'],
-    ['sentimento_fim', 'Sentimento no fim (1–5)', 'd1', 'alto', 'Média, apenas tratativas com início e fim'],
-    ['sentimento_delta', 'Δ sentimento', 's', 'alto', 'Fim − início'],
-    ['sentimento_melhora_pct', 'Tratativas com melhora', 'p', 'alto', 'Fim > início ÷ tratativas avaliadas'],
-    ['churn_30d_tratados_pct', 'Churn D30 · clientes tratados', 'p', 'baixo', 'FL_CHURN_30D dos clientes tratados (indício, não causalidade)'],
-    ['churn_apos_tratativa', 'Churn após o 1º atendimento', 'n', 'baixo', 'Clientes com data de churn ≥ data da 1ª tratativa'],
-  ]],
-]
-
-const fmt = (v, tipo) => tipo === 'p' ? pct(v) : tipo === 'd1' ? num(v, 1) : tipo === 's' ? sinal(v, 2) : num(v)
-const variacaoTexto = (a, b, tipo) => {
-  if (a === null || a === undefined || b === null || b === undefined) return { txt: '–', classe: '' }
-  if (tipo === 'p') return { txt: `${sinal(a - b)} p.p.`, delta: a - b }
-  if (tipo === 'd1' || tipo === 's') return { txt: sinal(a - b, 2), delta: a - b }
-  if (!b) return { txt: a ? 'novo' : '0', delta: a }
-  return { txt: `${sinal(((a - b) / b) * 100)}%`, delta: a - b }
+const isoLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+const segunda = (d) => { const x = new Date(d); x.setHours(12, 0, 0, 0); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x }
+const somaDias = (d, k) => { const x = new Date(d); x.setDate(x.getDate() + k); return x }
+const semanaIso = (d) => {
+  const x = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()))
+  x.setUTCDate(x.getUTCDate() + 4 - (x.getUTCDay() || 7))
+  return Math.ceil(((x - Date.UTC(x.getUTCFullYear(), 0, 1)) / 864e5 + 1) / 7)
 }
-const classeVar = (delta, melhor) => {
-  if (!melhor || !delta) return 'neutro'
-  return (melhor === 'alto' ? delta > 0 : delta < 0) ? 'bom' : 'ruim'
+const br = (v) => { if (!v) return ''; const d = v instanceof Date ? v : new Date(String(v).length === 10 ? `${v}T12:00:00` : v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleDateString('pt-BR') }
+const brHora = (v) => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }
+const n = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? null : Number(v))
+const num = (v) => (n(v) === null ? '–' : n(v).toLocaleString('pt-BR'))
+const dec = (v) => (n(v) === null ? '–' : n(v).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }))
+const pct = (v) => (n(v) === null ? '–' : `${dec(v)}%`)
+const pct0 = (v) => (n(v) === null ? '–' : `${Math.round(n(v))}%`)
+const sinal = (v) => (n(v) === null ? '' : `${v > 0 ? '+' : ''}${dec(v)}`)
+const lista = (v) => (Array.isArray(v) ? v.filter(Boolean) : String(v || '').split(/[;|]/).map((s) => s.trim()).filter(Boolean))
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const contrato = (chave) => { const c = String(chave || '').trim(); return c.length > 7 ? c.slice(0, -7) : c }
+const limpar = (t) => String(t || '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim()
+
+// Formatos testados para informar a semana ao backend: [nome do parâmetro, formato]
+const PARAMS_SEMANA = [['inicio', 'data'], ['semana', 'data'], ['data_inicio', 'data'], ['data', 'data'], ['dt_inicio', 'data'], ['semana', 'iso']]
+let paramCache = null
+
+// ------------------------------------------------------------------ estilos
+const CSS = `
+.rs2{--ac:#e8a33d;--rd:#e5484d;--gr:#3fb27f;--ln:rgba(140,150,170,.28);--sf:rgba(140,150,170,.07);font-size:13px}
+.rs2 *{box-sizing:border-box}
+.rs2-cab{position:static!important;top:auto!important;z-index:auto!important;display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between;align-items:flex-start;border:1px solid var(--ac);border-radius:10px;padding:16px 18px;background:linear-gradient(90deg,rgba(232,163,61,.10),transparent 60%)}
+.rs2-eyebrow{font-family:ui-monospace,Consolas,monospace;font-size:11px;letter-spacing:1.2px;color:var(--ac);font-weight:700}
+.rs2-cab h2{margin:6px 0 4px;font-size:22px}
+.rs2-cab small{opacity:.75;font-family:ui-monospace,Consolas,monospace}
+.rs2-ctrl{display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.rs2-linha{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.rs2 button,.rs2 select,.rs2 input,.rs2 textarea{font:inherit;color:inherit;background:var(--sf);border:1px solid var(--ln);border-radius:6px}
+.rs2 button{cursor:pointer;padding:7px 12px;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:700;letter-spacing:.6px}
+.rs2 button:hover{border-color:var(--ac)}
+.rs2 button.rs2-prim{background:#d92d20;border-color:#d92d20;color:#fff}
+.rs2 button:disabled{opacity:.45;cursor:not-allowed}
+.rs2 select,.rs2 input{padding:6px 9px}
+.rs2 select option{color:#111}
+.rs2 :focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.rs2-meta{margin:8px 2px 4px;font-family:ui-monospace,Consolas,monospace;font-size:11px;opacity:.8}
+.rs2-meta b.alerta{color:var(--ac)}
+.rs2-msg{font-size:12px;min-height:16px;margin:0 2px 10px;color:var(--ac)}
+.rs2-secao{border:1px solid var(--ln);border-radius:10px;padding:16px 18px;margin-bottom:12px;background:var(--sf)}
+.rs2-sec-topo{display:flex;gap:12px;align-items:flex-start;margin-bottom:12px}
+.rs2-n{font-family:ui-monospace,Consolas,monospace;color:var(--ac);border:1px solid var(--ac);border-radius:6px;padding:5px 8px;font-weight:700;font-size:12px}
+.rs2-sec-topo h3{margin:0;font-size:16px}
+.rs2-sec-topo p{margin:3px 0 0;font-size:12px;opacity:.7}
+.rs2-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:12px}
+.rs2-kpi{border:1px solid var(--ln);border-radius:8px;padding:10px 12px}
+.rs2-kpi b{display:block;font-size:20px;font-family:ui-monospace,Consolas,monospace}
+.rs2-kpi span{font-size:11px;opacity:.75}
+.rs2-kpi em{display:block;font-style:normal;font-size:11px;margin-top:3px}
+.rs2-kpi em.sobe{color:var(--gr)} .rs2-kpi em.desce{color:var(--rd)}
+.rs2-kpi.vermelho b{color:var(--rd)}
+.rs2 textarea{width:100%;padding:9px 11px;resize:vertical;min-height:64px}
+.rs2-pontos{margin:0 0 10px;padding-left:18px}
+.rs2-pontos li{margin:3px 0}
+.rs2-pontos li.atencao{color:var(--ac)}
+.rs2-casos{display:grid;gap:8px}
+.rs2-caso{border:1px solid var(--ln);border-left:4px solid var(--rd);border-radius:8px;padding:10px 12px}
+.rs2-caso-topo{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.rs2-nota{background:var(--rd);color:#fff;border-radius:4px;padding:2px 7px;font-size:11px;font-weight:700;font-family:ui-monospace,Consolas,monospace}
+.rs2-caso-topo small{opacity:.7}
+.rs2-caso dl{display:grid;grid-template-columns:auto 1fr;gap:3px 10px;margin:8px 0 0}
+.rs2-caso dt{opacity:.65;font-size:12px}
+.rs2-caso dd{margin:0}
+.rs2-link{background:none!important;border:none!important;color:var(--ac)!important;padding:4px 0!important;margin-top:4px}
+.rs2-tl{margin:6px 0 0;padding-left:18px;font-size:12px}
+.rs2-tl small{opacity:.65;margin-right:6px}
+.rs2-tab{width:100%;border-collapse:collapse;font-size:12px}
+.rs2-tab th,.rs2-tab td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--ln);vertical-align:top}
+.rs2-tab th{font-family:ui-monospace,Consolas,monospace;font-size:10px;letter-spacing:.8px;opacity:.7}
+.rs2-tab td.num,.rs2-tab th.num{text-align:right}
+.rs2-scroll{overflow-x:auto}
+.rs2-vazio{padding:12px;border:1px dashed var(--ln);border-radius:8px;opacity:.85}
+.rs2-aviso{padding:12px;border:1px solid var(--rd);border-radius:8px;margin-bottom:12px}
+.rs2-nota-met{font-size:12px;opacity:.75;margin:8px 0}
+.rs2-ins{border-left:3px solid var(--ac);padding:6px 10px;margin:6px 0}
+.rs2-ins.alerta{border-left-color:var(--rd)} .rs2-ins.positivo{border-left-color:var(--gr)}
+.rs2-ins small{opacity:.7}
+.rs2-preview{background:#fff;border-radius:8px;padding:16px;overflow-x:auto}
+@media (max-width:640px){.rs2-ctrl{align-items:stretch}.rs2-linha{justify-content:flex-start}}
+@media print{.rs2 .no-print{display:none!important}.rs2-secao{break-inside:avoid}}
+`
+
+// ------------------------------------------------------------------ componentes base
+function Secao({ n: numero, titulo, sub, children }) {
+  return (
+    <section className="rs2-secao">
+      <div className="rs2-sec-topo">
+        <span className="rs2-n">{String(numero).padStart(2, '0')}</span>
+        <div><h3>{titulo}</h3>{sub && <p>{sub}</p>}</div>
+      </div>
+      {children}
+    </section>
+  )
 }
 
-function Barra({ valor, max, tom = '' }) {
-  const largura = max ? Math.max(2, Math.min(100, (valor / max) * 100)) : 0
-  return <i className={`rs-barra ${tom}`}><em style={{ width: `${largura}%` }} /></i>
+function Tabela({ colunas, linhas, vazio, limite = 5 }) {
+  const [todas, setTodas] = useState(false)
+  if (!linhas?.length) return <div className="rs2-vazio">{vazio}</div>
+  const visiveis = todas ? linhas : linhas.slice(0, limite)
+  return (
+    <>
+      <div className="rs2-scroll">
+        <table className="rs2-tab">
+          <thead><tr>{colunas.map((c) => <th key={c.k} className={c.num ? 'num' : ''}>{c.t}</th>)}</tr></thead>
+          <tbody>
+            {visiveis.map((l, i) => (
+              <tr key={i}>{colunas.map((c) => <td key={c.k} className={c.num ? 'num' : ''}>{c.f ? c.f(l) : (l[c.k] ?? '–')}</td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {linhas.length > limite && (
+        <button type="button" className="rs2-link no-print" onClick={() => setTodas((t) => !t)}>
+          {todas ? '▾ mostrar menos' : `▸ ver todos (${linhas.length})`}
+        </button>
+      )}
+    </>
+  )
 }
 
-function Secao({ n, titulo, sub, children, acao }) {
-  return <section className="card rs-secao">
-    <div className="rs-secao-topo"><div><span className="rs-num">{String(n).padStart(2, '0')}</span><div><h3>{titulo}</h3>{sub && <p>{sub}</p>}</div></div>{acao}</div>
-    {children}
-  </section>
+function Variacao({ v, sufixo = ' p.p.', texto = 'vs semana anterior' }) {
+  if (n(v) === null || v === 0) return null
+  return <em className={v > 0 ? 'sobe' : 'desce'}>{v > 0 ? '▲' : '▼'} {sinal(v)}{sufixo} {texto}</em>
 }
 
-function Tabela({ colunas, linhas, vazio = 'Sem registros no período.' }) {
-  if (!linhas.length) return <div className="rs-vazio">{vazio}</div>
-  return <div className="rs-tabela-wrap"><table className="rs-tabela">
-    <thead><tr>{colunas.map((c) => <th key={c.k} className={c.num ? 'n' : ''}>{c.t}</th>)}</tr></thead>
-    <tbody>{linhas.map((l, i) => <tr key={i} className={l._fraco ? 'fraco' : ''}>{colunas.map((c) => <td key={c.k} className={c.num ? 'n' : ''}>{c.f ? c.f(l) : (l[c.k] ?? '–')}</td>)}</tr>)}</tbody>
-  </table></div>
-}
-
-function Ranking({ titulo, itens, total, campo = 'qtd', rotulo = (x) => x.nome, extra }) {
-  const max = Math.max(1, ...itens.map((x) => x[campo] || 0))
-  return <div className="rs-ranking"><span className="rs-mini-tit">{titulo}</span>
-    {itens.length ? itens.slice(0, 8).map((x, i) => <div className="rs-rank-linha" key={`${rotulo(x)}-${i}`}>
-      <em>{i + 1}</em><span title={rotulo(x)}>{rotulo(x)}</span><Barra valor={x[campo]} max={max} /><b>{num(x[campo])}</b>
-      <small>{x.pct !== undefined && x.pct !== null ? pct(x.pct) : total ? pct((x[campo] / total) * 100) : ''}</small>{extra && extra(x)}
-    </div>) : <div className="rs-vazio">Sem registros.</div>}
-  </div>
-}
-
-// ====================================================================== tela
-function AnaliseSemanal({ territorio = '', onAvisar }) {
-  const [semana, setSemana] = useState(() => segunda(iso(new Date())))
+// ------------------------------------------------------------------ relatório
+export default function RelatorioSemanal({ territorio = '' }) {
+  // O report é sempre da última semana fechada.
+  const [inicio, setInicio] = useState(() => somaDias(segunda(new Date()), -7))
   const [responsavel, setResponsavel] = useState('')
   const [dados, setDados] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [carregando, setCarregando] = useState(false)
   const [erro, setErro] = useState('')
-  const [conteudo, setConteudo] = useState(conteudoVazio())
-  const [autor, setAutor] = useState('')
-  const [salvando, setSalvando] = useState(false)
-  const [alterado, setAlterado] = useState(false)
+  const [msg, setMsg] = useState('')
   const [abertos, setAbertos] = useState({})
+  const [conclusao, setConclusao] = useState('')
+  const [preview, setPreview] = useState(false)
+  const [equipe, setEquipe] = useState([])
 
-  const carregar = async () => {
-    setLoading(true); setErro('')
+  const fim = somaDias(inicio, 6)
+  const inicioIso = isoLocal(inicio)
+  const semana = semanaIso(inicio)
+  const chaveConclusao = `rs2-conclusao-${inicioIso}-${responsavel || 'equipe'}`
+
+  const carregar = useCallback(async () => {
+    setCarregando(true); setErro(''); setMsg('')
     try {
-      const q = new URLSearchParams({ semana })
-      if (territorio) q.set('territorio', territorio)
-      if (responsavel) q.set('responsavel', responsavel)
-      const resp = await fetch(`/api/relatorio/semanal?${q}`)
-      if (!resp.ok) { let m = `Erro ${resp.status}`; try { m = (await resp.json()).detail || m } catch { /* padrão */ } throw new Error(m) }
-      const j = await resp.json()
-      setDados(j)
-      setConteudo({ ...conteudoVazio(), ...(j.analise?.conteudo || {}) })
-      setAlterado(false)
-    } catch (e) { setErro(e.message || 'Não foi possível gerar o relatório.') } finally { setLoading(false) }
-  }
-  useEffect(() => { carregar() }, [semana, territorio, responsavel])
+      // O backend pode nomear o parâmetro da semana de formas diferentes.
+      // Tenta cada formato e só aceita a resposta cujo periodo.inicio bate com a semana escolhida.
+      const tentativas = paramCache ? [paramCache] : PARAMS_SEMANA
+      let corpo = null; let ultimoErro = ''
+      for (const [nome, formato] of tentativas) {
+        const q = new URLSearchParams({ [nome]: formato === 'iso' ? semanaIso(inicio) : inicioIso })
+        if (responsavel) q.set('responsavel', responsavel)
+        if (territorio) q.set('territorio', territorio)
+        const r = await fetch(`${API}${ROTA_RELATORIO}?${q}`)
+        const c = await r.json().catch(() => ({}))
+        if (!r.ok) { ultimoErro = Array.isArray(c.detail) ? `parâmetro ${nome} recusado` : (c.detail || `Erro ${r.status}`); continue }
+        if (c?.periodo?.inicio === inicioIso) { paramCache = [nome, formato]; corpo = c; break }
+        ultimoErro = `o backend devolveu a semana ${br(c?.periodo?.inicio)} em vez de ${br(inicioIso)}`
+      }
+      if (!corpo) throw new Error(`${ultimoErro}. O backend não aceitou a semana escolhida. Envie as linhas 521 a 541 do main.py.`)
+      setDados(corpo)
+      const nomes = (Array.isArray(corpo.equipe) ? corpo.equipe : [])
+        .map((x) => (typeof x === 'string' ? x : x?.nome || x?.responsavel)).filter(Boolean)
+      if (nomes.length) setEquipe((e) => [...new Set([...e, ...nomes])].sort())
+    } catch (e) {
+      setDados(null)
+      setErro(`Não foi possível carregar o relatório: ${e.message}`)
+    } finally {
+      setCarregando(false)
+    }
+  }, [inicioIso, responsavel, territorio])
 
-  const editar = (k, v) => { setConteudo((c) => ({ ...c, [k]: v })); setAlterado(true) }
-  const editarAcao = (id, k, v) => { setConteudo((c) => ({ ...c, plano: c.plano.map((a) => a.id === id ? { ...a, [k]: v } : a) })); setAlterado(true) }
-  const editarAprendizado = (chave, v) => { setConteudo((c) => ({ ...c, aprendizados: { ...c.aprendizados, [chave]: v } })); setAlterado(true) }
+  useEffect(() => { carregar() }, [carregar])
+  useEffect(() => { setConclusao(window.localStorage.getItem(chaveConclusao) || '') }, [chaveConclusao])
+  useEffect(() => { try { window.localStorage.setItem(chaveConclusao, conclusao) } catch { /* sem armazenamento */ } }, [chaveConclusao, conclusao])
 
-  const salvar = async () => {
-    if (!autor) { onAvisar?.('Selecione quem está salvando a análise.'); return }
-    setSalvando(true)
-    try {
-      const resp = await fetch(`/api/relatorio/semanal/${dados.periodo.inicio}`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conteudo, atualizado_por: autor, territorio: territorio || null, responsavel: responsavel || null }),
-      })
-      if (!resp.ok) throw new Error(`Erro ${resp.status}`)
-      const j = await resp.json()
-      setDados((d) => ({ ...d, analise: j })); setAlterado(false)
-      onAvisar?.('✓ Análise da semana salva')
-    } catch (e) { onAvisar?.(`⚠ Não foi possível salvar: ${e.message}`) } finally { setSalvando(false) }
-  }
+  // ----------------------------------------------------------- dados do backend
+  const S = dados?.indicadores?.semana || {}
+  const A = dados?.indicadores?.anterior || {}
+  const temTratativas = n(S.tratativas) > 0
+  const dp = (a, b) => (n(a) !== null && n(b) !== null ? n(a) - n(b) : null)
+  const varEfetivo = dp(S.contato_efetivo_pct, A.contato_efetivo_pct)
+  const varDelta = dp(S.sentimento_delta, A.sentimento_delta)
+  const amostraPequena = dados?.amostra_pequena ?? (n(S.tratativas) !== null && n(S.tratativas) < AMOSTRA_MINIMA)
 
-  const importarPendentes = () => {
-    const ant = dados?.analise_anterior?.conteudo?.plano || []
-    const pend = ant.filter((a) => !['Concluída', 'Cancelada'].includes(a.status) && a.acao)
-    if (!pend.length) { onAvisar?.('Nenhuma ação pendente na semana anterior.'); return }
-    const existentes = new Set(conteudo.plano.map((a) => a.acao))
-    const novas = pend.filter((a) => !existentes.has(a.acao)).map((a) => ({ ...a, id: Math.random().toString(36).slice(2), origem: a.origem ? `${a.origem} (sem. anterior)` : 'Semana anterior' }))
-    editar('plano', [...conteudo.plano, ...novas])
-    onAvisar?.(`${novas.length} ação(ões) importada(s)`)
-  }
+  const criticos = useMemo(() => (Array.isArray(dados?.avaliacoes_criticas) ? dados.avaliacoes_criticas : null), [dados])
+  const semCriticos = criticos === null
 
-  const m = dados?.indicadores?.semana || {}
-  const ma = dados?.indicadores?.anterior || {}
-  const mc = dados?.indicadores?.acumulado || {}
-  const d = dados?.diagnostico || {}
-  const rotuloSemana = dados ? `${br(dados.periodo.inicio)} a ${br(dados.periodo.fim)}` : ''
-
-  const mensagensAuto = useMemo(() => {
-    if (!dados) return []
-    const out = []
-    out.push(`${num(m.tratativas)} tratativas com ${num(m.clientes)} clientes; contato efetivo de ${pct(m.contato_efetivo_pct)} (semana anterior: ${pct(ma.contato_efetivo_pct)}).`)
-    out.push(`${num(m.concluidas_com_contato)} conclusões com contato efetivo e ${num(m.concluidas_sem_contato)} sem contato, que não contam como resolução.`)
-    if (d.causas?.[0]) out.push(`Principal dor: ${d.causas[0].nome} (${num(d.causas[0].qtd)} caso(s), ${pct(d.causas[0].pct)}).`)
-    if (m.sentimento_delta !== null && m.sentimento_delta !== undefined) out.push(`Sentimento evoluiu ${sinal(m.sentimento_delta, 2)} ponto em média, em ${num(m.sentimento_avaliadas)} avaliação(ões).`)
-    if (m.reaberturas) out.push(`${num(m.reaberturas)} caso(s) reaberto(s), em média ${num(m.reabertura_dias_media, 1)} dia(s) após a conclusão.`)
-    if (m.churn_apos_tratativa) out.push(`${num(m.churn_apos_tratativa)} cliente(s) atendido(s) com churn registrado após o 1º atendimento.`)
-    return out
+  const causas = useMemo(() => {
+    const lst = Array.isArray(dados?.diagnostico?.causas) ? dados.diagnostico.causas : []
+    const ca = Array.isArray(dados?.diagnostico?.causa_acao) ? dados.diagnostico.causa_acao : []
+    const topAcao = (nome) => ca.filter((x) => (x.causa ?? x.nome) === nome).sort((a, b) => (n(b.qtd) || 0) - (n(a.qtd) || 0))[0]?.acao || null
+    return lst.filter((c) => n(c.qtd) > 0).sort((a, b) => b.qtd - a.qtd).map((c) => ({ ...c, acao: topAcao(c.nome) }))
   }, [dados])
+  const app = dados?.orientacao_app || null
+  const insights = Array.isArray(dados?.insights) ? dados.insights : []
 
-  const textoEmail = useMemo(() => {
-    if (!dados) return ''
-    const st = STATUS_PILOTO.find((s) => s.id === conteudo.status)
-    const ins = (dados.insights || []).filter((i) => i.nivel !== 'info').slice(0, 5)
-    const plano = conteudo.plano.filter((a) => a.acao)
-    return [
-      `Piloto Berçário AntiChurn · Relatório semanal · ${rotuloSemana}${territorio ? ` · ${territorio}` : ''}${responsavel ? ` · ${responsavel}` : ''}`,
-      st ? `Status do piloto: ${st.rotulo}` : '',
-      '',
-      'RESUMO EXECUTIVO',
-      conteudo.resumo?.trim() || mensagensAuto.map((x) => `• ${x}`).join('\n'),
-      '',
-      'INDICADORES (semana | anterior | acumulado)',
-      `• Tratativas: ${num(m.tratativas)} | ${num(ma.tratativas)} | ${num(mc.tratativas)}`,
-      `• Contato efetivo: ${pct(m.contato_efetivo_pct)} | ${pct(ma.contato_efetivo_pct)} | ${pct(mc.contato_efetivo_pct)}`,
-      `• Concluídas com contato: ${pct(m.concluidas_com_contato_pct)} | ${pct(ma.concluidas_com_contato_pct)} | ${pct(mc.concluidas_com_contato_pct)}`,
-      `• Concluídas sem contato: ${pct(m.concluidas_sem_contato_pct)} | ${pct(ma.concluidas_sem_contato_pct)} | ${pct(mc.concluidas_sem_contato_pct)}`,
-      `• Δ sentimento: ${sinal(m.sentimento_delta, 2)} | ${sinal(ma.sentimento_delta, 2)} | ${sinal(mc.sentimento_delta, 2)}`,
-      `• Reaberturas: ${num(m.reaberturas)} | ${num(ma.reaberturas)} | taxa acumulada ${pct(mc.taxa_reabertura_acum_pct)}`,
-      '',
-      'PRINCIPAIS INSIGHTS',
-      ins.length ? ins.map((i) => `• ${i.titulo}: ${i.evidencia}`).join('\n') : '• Sem pontos de atenção relevantes.',
-      '',
-      'CASOS DE DESTAQUE',
-      (dados.casos_destaque || []).slice(0, 5).map((c) => `• ${c.tipo} · ${c.cidade || '-'} · ${c.motivo_selecao}${conteudo.aprendizados?.[c.chave] ? ` · Aprendizado: ${conteudo.aprendizados[c.chave]}` : ''}`).join('\n') || '• Nenhum caso selecionado.',
-      '',
-      'PLANO DE AÇÃO',
-      plano.length ? plano.map((a) => `• ${a.acao} · ${a.responsavel || 'responsável a definir'} · prazo ${a.prazo ? br(a.prazo) : 'a definir'} · ${a.status}`).join('\n') : '• A definir.',
-      conteudo.decisoes?.trim() ? `\nDECISÕES SOLICITADAS\n${conteudo.decisoes.trim()}` : '',
-      '',
-      dados.amostra_pequena ? 'Observação: amostra abaixo de 30 tratativas; resultados indicativos.' : '',
-      'Nota: concluído não significa resolvido; churn de clientes tratados é indício, não prova de efeito do piloto.',
-    ].filter((x, i, arr) => !(x === '' && arr[i - 1] === '')).join('\n')
-  }, [dados, conteudo, mensagensAuto])
+  // Evolução do contato efetivo nas semanas com tratativa, até a semana selecionada.
+  const evolucao = useMemo(() => (Array.isArray(dados?.tendencia) ? dados.tendencia : [])
+    .filter((t) => n(t.tratativas) > 0 && t.semana <= inicioIso && n(t.contato_efetivo_pct) !== null).slice(-4), [dados, inicioIso])
 
-  const copiar = async () => { await navigator.clipboard.writeText(textoEmail); onAvisar?.('✓ Resumo copiado para e-mail') }
+  // Destaques: até 3 frases positivas/neutras + 1 ponto de atenção. Somente com dado existente.
+  const { destaques, atencao } = useMemo(() => {
+    const d = []
+    if (n(S.contato_efetivo_pct) !== null) d.push(`Contato efetivo de ${pct(S.contato_efetivo_pct)}${n(varEfetivo) ? ` (${sinal(varEfetivo)} p.p. vs semana anterior)` : ''}.`)
+    if (n(S.sentimento_delta) > 0) d.push(`Sentimento médio subiu de ${dec(S.sentimento_inicio)} para ${dec(S.sentimento_fim)} após a tratativa${n(S.sentimento_melhora_pct) !== null ? `: ${pct0(S.sentimento_melhora_pct)} dos clientes avaliados melhoraram${n(S.sentimento_piora_pct) === 0 ? ' e nenhum piorou' : ''}` : ''}.`)
+    if (causas[0]) d.push(`Principal dor: ${causas[0].nome} (${num(causas[0].qtd)} caso(s)${causas[0].categoria ? ` · ${causas[0].categoria}` : ''}).`)
+    if (app && n(app.tratativas) > 0) d.push(`${num(app.tratativas)} cliente(s) precisaram de Orientação App, reforçando o valor do atendimento guiado.`)
+    let a = null
+    if (criticos?.length) a = `${num(criticos.length)} cliente(s) finalizaram com nota ≤ 3 e seguem como prioridade.`
+    else if (n(S.sem_contato_3_pct) >= 30) a = `${pct0(S.sem_contato_3_pct)} dos clientes com tentativa seguiram sem contato após 3 tentativas.`
+    else if (n(S.sentimento_delta) !== null && S.sentimento_delta <= 0) a = `Sentimento médio não evoluiu na tratativa (${dec(S.sentimento_inicio)} → ${dec(S.sentimento_fim)}).`
+    return { destaques: d.slice(0, 3), atencao: a }
+  }, [S, varEfetivo, causas, app, criticos])
+
+  // ----------------------------------------------------------- e-mail executivo
+  const assunto = `Berçário AntiChurn | Report Semanal – Semana ${semana} (${br(inicio)} a ${br(fim)})`
+  const relato = (c) => limpar(c.observacao) || lista(c.causas).join(', ') || 'Não informado'
+  const acao = (c) => lista(c.acoes).join(', ') || 'Não informada'
+
+  const cards = [
+    ['TRATATIVAS', num(S.tratativas), n(S.concluidas_pct) !== null ? `${pct0(S.concluidas_pct)} concluídas` : ''],
+    ['CONTATO EFETIVO', pct(S.contato_efetivo_pct), n(varEfetivo) ? `${sinal(varEfetivo)} p.p. vs sem. anterior` : `${num(S.contato_efetivo)} clientes`],
+    ['SENTIMENTO', n(S.sentimento_fim) !== null ? `${dec(S.sentimento_inicio)} → ${dec(S.sentimento_fim)}` : '–', n(S.sentimento_melhora_pct) !== null ? `${pct0(S.sentimento_melhora_pct)} melhoraram` : ''],
+    ['CASOS CRÍTICOS', semCriticos ? '–' : num(criticos.length), 'nota final ≤ 3'],
+  ]
+  const textoEvolucao = evolucao.length > 1 ? `Evolução do contato efetivo: ${evolucao.map((t) => `${t.rotulo} ${pct(t.contato_efetivo_pct)}`).join(' → ')}` : ''
+
+  const emailTexto = () => {
+    const l = ['Olá, pessoal!', '', `Segue o report semanal do piloto Berçário AntiChurn (Semana ${semana} · ${br(inicio)} a ${br(fim)}).`, '', 'NÚMEROS DA SEMANA']
+    cards.forEach(([k, v, s2]) => l.push(`• ${k}: ${v}${s2 ? ` (${s2})` : ''}`))
+    if (textoEvolucao) l.push(textoEvolucao)
+    if (destaques.length) { l.push('', 'DESTAQUES'); destaques.forEach((d) => l.push(`✓ ${d}`)) }
+    if (atencao) l.push('', `PONTO DE ATENÇÃO: ${atencao}`)
+    l.push('', `CASOS CRÍTICOS · NOTA FINAL ≤ 3 (${criticos.length})`)
+    if (!criticos.length) l.push('Nenhum cliente finalizou a tratativa com nota ≤ 3 nesta semana.')
+    criticos.forEach((c, i) => l.push(`${i + 1}. Contrato ${c.contrato || contrato(c.chave)} · ${c.cidade || '-'} · Nota ${c.nota_final}`, `   Dor: ${relato(c)}`, `   Ação: ${acao(c)} | Situação: ${c.situacao || 'Em acompanhamento'}`))
+    if (conclusao.trim()) l.push('', 'LEITURA DA SEMANA', conclusao.trim())
+    if (amostraPequena) l.push('', `Amostra abaixo de ${AMOSTRA_MINIMA} tratativas: resultados indicativos.`)
+    l.push('', 'Detalhamento completo na Central de Tratativas › Relatório Semanal.', '', 'Atenciosamente,', ASSINATURA)
+    return l.join('\n')
+  }
+
+  // HTML em tabelas com estilo inline: formato que o Outlook mantém ao colar.
+  const emailHtml = () => {
+    const F = 'font-family:Segoe UI,Arial,sans-serif;'
+    const tit = (t, cor = '#1f2a37') => `<tr><td style="${F}padding:18px 0 6px;font-size:12px;font-weight:700;letter-spacing:1px;color:${cor};border-bottom:2px solid ${cor}">${t}</td></tr>`
+    let h = `<table role="presentation" cellpadding="0" cellspacing="0" width="660" style="${F}width:660px;max-width:100%;color:#1f2a37;font-size:14px;border-collapse:collapse">`
+    h += `<tr><td style="background:#1f2a37;padding:16px 20px;border-left:6px solid #e8a33d">
+      <div style="${F}font-size:11px;letter-spacing:1.5px;color:#e8a33d;font-weight:700">BERÇÁRIO ANTICHURN · REPORT SEMANAL</div>
+      <div style="${F}font-size:20px;color:#ffffff;font-weight:700;margin-top:4px">Semana ${semana} · ${br(inicio)} a ${br(fim)}</div></td></tr>`
+    h += `<tr><td style="padding:16px 0 6px">Olá, pessoal! Segue o report da semana, com os resultados do piloto e os casos que exigem atenção.</td></tr>`
+    h += `<tr><td style="padding:8px 0 4px"><table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:separate;border-spacing:5px 0"><tr>`
+    cards.forEach(([k, v, s2], i) => {
+      const critico = i === 3
+      const subCor = i === 1 && n(varEfetivo) > 0 ? '#1e8a5a' : i === 1 && n(varEfetivo) < 0 ? '#c41e1e' : '#6b7684'
+      h += `<td width="25%" style="${F}background:#f5f7fa;border-top:3px solid ${critico ? '#c41e1e' : '#e8a33d'};padding:10px 10px;vertical-align:top">
+        <div style="font-size:10px;letter-spacing:1px;color:#6b7684;font-weight:700">${k}</div>
+        <div style="font-size:20px;font-weight:700;color:${critico && criticos.length ? '#c41e1e' : '#1f2a37'};margin:2px 0">${esc(v)}</div>
+        <div style="font-size:11px;color:${subCor}">${esc(s2)}</div></td>`
+    })
+    h += `</tr></table></td></tr>`
+    if (textoEvolucao) h += `<tr><td style="padding:6px 5px 0;font-size:12px;color:#6b7684">${esc(textoEvolucao)}</td></tr>`
+    if (destaques.length || atencao) {
+      h += tit('DESTAQUES DA SEMANA')
+      h += `<tr><td style="padding:8px 0"><table role="presentation" cellpadding="0" cellspacing="0" width="100%">`
+      destaques.forEach((d) => { h += `<tr><td width="22" style="${F}color:#1e8a5a;font-weight:700;vertical-align:top;padding:3px 0">✓</td><td style="${F}padding:3px 0">${esc(d)}</td></tr>` })
+      if (atencao) h += `<tr><td width="22" style="${F}color:#b26a00;font-weight:700;vertical-align:top;padding:3px 0">!</td><td style="${F}padding:3px 0"><b>Ponto de atenção:</b> ${esc(atencao)}</td></tr>`
+      h += `</table></td></tr>`
+    }
+    h += tit(`CASOS CRÍTICOS · NOTA FINAL ≤ 3 (${criticos.length})`, '#c41e1e')
+    if (!criticos.length) h += `<tr><td style="padding:8px 0">Nenhum cliente finalizou a tratativa com nota ≤ 3 nesta semana.</td></tr>`
+    else {
+      h += `<tr><td style="padding:8px 0"><table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;font-size:13px">
+        <tr style="background:#f5f7fa">${['CLIENTE', 'NOTA', 'DOR RELATADA', 'AÇÃO · SITUAÇÃO'].map((t) => `<td style="${F}padding:7px 8px;font-size:10px;letter-spacing:.8px;font-weight:700;color:#6b7684">${t}</td>`).join('')}</tr>`
+      criticos.forEach((c) => {
+        const pend = /acompanh|aguard|retorno|pend/i.test(c.situacao || 'Em acompanhamento')
+        h += `<tr style="border-bottom:1px solid #e3e7ed">
+          <td style="${F}padding:8px;vertical-align:top;white-space:nowrap;border-bottom:1px solid #e3e7ed"><b>${esc(c.contrato || contrato(c.chave))}</b><br><span style="color:#6b7684;font-size:12px">${esc(c.cidade || '-')}</span></td>
+          <td style="${F}padding:8px;vertical-align:top;border-bottom:1px solid #e3e7ed"><span style="background:#c41e1e;color:#fff;font-weight:700;padding:2px 7px;font-size:12px">${esc(c.nota_final)}</span></td>
+          <td style="${F}padding:8px;vertical-align:top;border-bottom:1px solid #e3e7ed">${esc(relato(c))}</td>
+          <td style="${F}padding:8px;vertical-align:top;border-bottom:1px solid #e3e7ed">${esc(acao(c))}<br><span style="background:${pend ? '#fff4e0' : '#eef1f5'};color:${pend ? '#9a5b00' : '#44505f'};font-size:11px;font-weight:700;padding:1px 6px">${esc(c.situacao || 'Em acompanhamento')}</span></td></tr>`
+      })
+      h += `</table></td></tr>`
+    }
+    if (conclusao.trim()) {
+      h += tit('LEITURA DA SEMANA')
+      h += `<tr><td style="padding:8px 0">${esc(conclusao.trim()).replace(/\n/g, '<br>')}</td></tr>`
+    }
+    h += `<tr><td style="padding:16px 0 4px;font-size:12px;color:#6b7684">${amostraPequena ? `Amostra abaixo de ${AMOSTRA_MINIMA} tratativas: resultados indicativos. ` : ''}Detalhamento completo na Central de Tratativas › Relatório Semanal.</td></tr>`
+    h += `<tr><td style="padding:12px 0 0">Atenciosamente,<br><b>${esc(ASSINATURA)}</b><br><span style="font-size:12px;color:#6b7684">Piloto Berçário AntiChurn · Suporte Comercial RSI</span></td></tr></table>`
+    return h
+  }
+
+  const podeEnviar = dados && !semCriticos && temTratativas
+  const motivoBloqueio = !dados ? 'Relatório não carregado.' : semCriticos ? 'O backend não enviou os casos críticos.' : !temTratativas ? 'Semana sem tratativas registradas. Volte para a última semana fechada (◀).' : ''
+
+  // Cópia compatível com site aberto por IP/http na rede interna (sem "contexto seguro"):
+  // a API moderna só funciona em https ou localhost; o método clássico funciona em ambos.
+  const copiarClassico = (conteudo, html) => {
+    const el = document.createElement(html ? 'div' : 'textarea')
+    el.setAttribute('aria-hidden', 'true')
+    el.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;background:#fff;color:#1f2a37'
+    if (html) { el.contentEditable = 'true'; el.innerHTML = conteudo } else { el.value = conteudo }
+    document.body.appendChild(el)
+    let ok = false
+    try {
+      if (html) {
+        const sel = window.getSelection(); const r = document.createRange()
+        r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r)
+        ok = document.execCommand('copy'); sel.removeAllRanges()
+      } else {
+        el.focus(); el.select(); ok = document.execCommand('copy')
+      }
+    } catch { ok = false }
+    document.body.removeChild(el)
+    return ok
+  }
+
+  const copiarEmail = async () => {
+    if (!podeEnviar) { setMsg(`Cópia bloqueada: ${motivoBloqueio}`); return }
+    const html = emailHtml(); const texto = emailTexto()
+    let ok = false
+    if (window.isSecureContext && window.ClipboardItem && navigator.clipboard?.write) {
+      try {
+        await navigator.clipboard.write([new window.ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([texto], { type: 'text/plain' }),
+        })])
+        ok = true
+      } catch { ok = false }
+    }
+    if (!ok) ok = copiarClassico(html, true)
+    if (!ok) ok = copiarClassico(texto, false)
+    if (ok) setMsg('E-mail copiado. Cole no corpo do Outlook (Ctrl+V). Use COPIAR ASSUNTO para o assunto.')
+    else { setPreview(true); setMsg('O navegador bloqueou a cópia. Abri a pré-visualização: selecione o e-mail (Ctrl+A dentro dele) e copie com Ctrl+C.') }
+  }
+
+  const copiarAssunto = async () => {
+    let ok = false
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(assunto); ok = true } catch { ok = false }
+    }
+    if (!ok) ok = copiarClassico(assunto, false)
+    setMsg(ok ? 'Assunto copiado.' : `Copie o assunto manualmente: ${assunto}`)
+  }
 
   const exportarCsv = () => {
     if (!dados) return
-    const linhas = [['SECAO', 'ITEM', 'SEMANA', 'ANTERIOR', 'ACUMULADO']]
-    PAINEL.forEach(([g, itens]) => itens.forEach(([k, r]) => linhas.push([g, r, m[k], ma[k], mc[k]])))
-    linhas.push([]); linhas.push(['CAUSA', 'CATEGORIA', 'QTD', 'ANTERIOR', 'VAR'])
-    ;(d.causas || []).forEach((c) => linhas.push([c.nome, c.categoria || '', c.qtd, c.anterior, c.var]))
-    linhas.push([]); linhas.push(['CAUSA', 'ACAO', 'QTD', 'CONTATO %', 'DELTA SENTIMENTO'])
-    ;(d.causa_acao || []).forEach((c) => linhas.push([c.causa, c.acao, c.qtd, c.contato_pct, c.delta_sentimento]))
-    linhas.push([]); linhas.push(['CASO', 'TIPO', 'CIDADE', 'MOTIVO', 'APRENDIZADO'])
-    ;(dados.casos_destaque || []).forEach((c) => linhas.push([c.chave_mascarada, c.tipo, c.cidade, c.motivo_selecao, conteudo.aprendizados?.[c.chave] || '']))
-    const csv = '\uFEFF' + linhas.map((l) => l.map(csvCelula).join(';')).join('\n')
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
-    a.download = `relatorio_semanal_${dados.periodo.inicio}.csv`; a.click(); URL.revokeObjectURL(a.href)
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const linhas = [['Contrato', 'Cidade', 'Responsável', 'Nota final', 'Relato', 'Ação', 'Situação', 'Registrado em']]
+    ;(criticos || []).forEach((c) => linhas.push([c.contrato || contrato(c.chave), c.cidade, c.responsavel, c.nota_final, relato(c), acao(c), c.situacao, brHora(c.registrado_em)]))
+    linhas.push([], ['Causa raiz', 'Categoria', 'Casos', '% semana', 'Semana anterior', 'Ação mais usada'])
+    causas.forEach((c) => linhas.push([c.nome, c.categoria, c.qtd, c.pct, c.anterior, c.acao]))
+    const blob = new Blob(['\ufeff' + linhas.map((l) => l.map(q).join(';')).join('\n')], { type: 'text/csv;charset=utf-8' })
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `relatorio_semanal_${inicioIso}.csv`; a.click()
+    URL.revokeObjectURL(a.href)
   }
 
-  const maxTend = (k) => Math.max(1, ...(dados?.tendencia || []).map((x) => Number(x[k]) || 0))
-  const funilMax = Math.max(1, ...(dados?.funil || []).map((x) => x.qtd))
-  const statusAtual = STATUS_PILOTO.find((s) => s.id === conteudo.status)
+  const alternar = (k) => setAbertos((a) => ({ ...a, [k]: !a[k] }))
 
-  return <section className="rs">
-    {/* ------------------------------------------------ cabeçalho */}
-    <div className="card rs-header">
-      <div className="rs-header-tit">
-        <span>RELATÓRIO SEMANAL · PILOTO BERÇÁRIO ANTICHURN</span>
-        <h2>Desempenho, dores e insights da semana</h2>
-        <p>{rotuloSemana ? `Semana ${dados?.periodo?.semana_iso} · ${rotuloSemana}` : 'Carregando…'}{territorio ? ` · ${territorio}` : ''}{responsavel ? ` · ${responsavel}` : ''}</p>
-      </div>
-      <div className="rs-controles no-print">
-        <div className="rs-semana">
-          <button type="button" className="btn" onClick={() => setSemana(somaDias(semana, -7))} aria-label="Semana anterior">◀</button>
-          <input type="date" value={semana} onChange={(e) => e.target.value && setSemana(segunda(e.target.value))} aria-label="Semana de referência" />
-          <button type="button" className="btn" onClick={() => setSemana(somaDias(semana, 7))} aria-label="Próxima semana">▶</button>
-          <button type="button" className="btn" onClick={() => setSemana(segunda(iso(new Date())))}>ATUAL</button>
+  // ----------------------------------------------------------- tela
+  return (
+    <div className="rs2">
+      <style>{CSS}</style>
+
+      <div className="rs2-cab">
+        <div>
+          <div className="rs2-eyebrow">RELATÓRIO SEMANAL · PILOTO BERÇÁRIO ANTICHURN</div>
+          <h2>Desempenho, dores e casos críticos</h2>
+          <small>Semana {semana} · {br(inicio)} a {br(fim)}</small>
         </div>
-        <select className="in" value={responsavel} onChange={(e) => setResponsavel(e.target.value)} aria-label="Filtrar responsável">
-          <option value="">TODA A EQUIPE</option>{RESPONSAVEIS.map((r) => <option key={r} value={r}>{r}</option>)}
-        </select>
-        <div className="rs-botoes">
-          <button type="button" className="btn" onClick={carregar}>↻ ATUALIZAR</button>
-          <button type="button" className="btn" onClick={exportarCsv} disabled={!dados}>⤓ CSV</button>
-          <button type="button" className="btn" onClick={() => window.print()} disabled={!dados}>⎙ PDF</button>
-          <button type="button" className="btn red" onClick={copiar} disabled={!dados}>✉ COPIAR E-MAIL</button>
-        </div>
-      </div>
-    </div>
-
-    {loading && <div className="card estado">Gerando relatório da semana…</div>}
-    {erro && <div className="card estado erro">{erro}<button className="btn" onClick={carregar}>TENTAR NOVAMENTE</button></div>}
-
-    {!loading && !erro && dados && <>
-      <div className="rs-faixa">
-        <span>Base de clientes: <b>{dados.base?.disponivel ? (dados.base.carregado_em || 'carregada') : 'indisponível'}</b>{dados.base?.data_d0_max ? ` · D0 até ${dados.base.data_d0_max}` : ''}</span>
-        <span>Gerado em <b>{brHora(dados.periodo.gerado_em)}</b></span>
-        {dados.analise?.atualizado_em && <span>Análise salva por <b>{dados.analise.atualizado_por || '–'}</b> em {brHora(dados.analise.atualizado_em)}</span>}
-        {dados.amostra_pequena && <span className="rs-alerta-mini">AMOSTRA &lt; 30 · RESULTADOS INDICATIVOS</span>}
-      </div>
-
-      {/* ------------------------------------------------ 01 resumo executivo */}
-      <Secao n={1} titulo="Resumo executivo" sub="Comece pela conclusão. Os pontos automáticos servem de base; o texto final é seu.">
-        <div className="rs-resumo-grid">
-          <div>
-            <span className="rs-mini-tit">STATUS GERAL DO PILOTO</span>
-            <div className="rs-status">{STATUS_PILOTO.map((s) => <button type="button" key={s.id} className={`rs-status-btn ${s.id} ${conteudo.status === s.id ? 'on' : ''}`} onClick={() => editar('status', s.id)}>{s.rotulo}</button>)}</div>
-            <span className="rs-mini-tit">PONTOS AUTOMÁTICOS DA SEMANA</span>
-            <ul className="rs-lista">{mensagensAuto.map((x) => <li key={x}>{x}</li>)}</ul>
-            <button type="button" className="btn no-print" onClick={() => editar('resumo', mensagensAuto.map((x) => `• ${x}`).join('\n'))}>USAR COMO BASE DO TEXTO</button>
+        <div className="rs2-ctrl no-print">
+          <div className="rs2-linha">
+            <button type="button" aria-label="Semana anterior" onClick={() => setInicio((d) => somaDias(d, -7))}>◀</button>
+            <input type="date" aria-label="Semana" value={inicioIso}
+              onChange={(e) => e.target.value && setInicio(segunda(new Date(`${e.target.value}T12:00:00`)))} />
+            <button type="button" aria-label="Próxima semana" onClick={() => setInicio((d) => somaDias(d, 7))}>▶</button>
+            <button type="button" title="Última semana fechada" onClick={() => setInicio(somaDias(segunda(new Date()), -7))}>ÚLTIMA FECHADA</button>
           </div>
-          <div className="rs-campos">
-            <label><span className="rs-mini-tit">MENSAGEM EXECUTIVA (o quê + número + comparação + implicação)</span>
-              <textarea className="in" rows={7} value={conteudo.resumo} onChange={(e) => editar('resumo', e.target.value)} placeholder="Ex.: O contato efetivo subiu 8 p.p. após a 3ª tentativa passar a ser feita à noite. Isso permite…" /></label>
-            <label><span className="rs-mini-tit">DECISÕES OU APOIOS SOLICITADOS À GESTÃO</span>
-              <textarea className="in" rows={3} value={conteudo.decisoes} onChange={(e) => editar('decisoes', e.target.value)} placeholder="Decisão objetiva, responsável sugerido e prazo. Se não houver, deixe em branco." /></label>
+          <select aria-label="Responsável" value={responsavel} onChange={(e) => setResponsavel(e.target.value)}>
+            <option value="">TODA A EQUIPE</option>
+            {equipe.map((r) => <option key={r} value={r}>{r}</option>)}
+          </select>
+          <div className="rs2-linha">
+            <button type="button" onClick={carregar} disabled={carregando}>{carregando ? 'CARREGANDO…' : '↻ ATUALIZAR'}</button>
+            <button type="button" onClick={exportarCsv} disabled={!dados}>⤓ CSV</button>
+            <button type="button" onClick={() => window.print()} disabled={!dados}>⎙ PDF</button>
+            <button type="button" onClick={() => setPreview((v) => !v)} disabled={!podeEnviar} aria-expanded={preview}>👁 VER E-MAIL</button>
+            <button type="button" onClick={copiarAssunto} disabled={!podeEnviar}>COPIAR ASSUNTO</button>
+            <button type="button" className="rs2-prim" onClick={copiarEmail} disabled={!dados}>✉ COPIAR E-MAIL</button>
           </div>
         </div>
-        <div className="rs-kpis">
-          {[['TRATATIVAS', num(m.tratativas), variacaoTexto(m.tratativas, ma.tratativas, 'n'), null],
-            ['CONTATO EFETIVO', pct(m.contato_efetivo_pct), variacaoTexto(m.contato_efetivo_pct, ma.contato_efetivo_pct, 'p'), 'alto'],
-            ['CONCLUÍDAS C/ CONTATO', pct(m.concluidas_com_contato_pct), variacaoTexto(m.concluidas_com_contato_pct, ma.concluidas_com_contato_pct, 'p'), 'alto'],
-            ['Δ SENTIMENTO', sinal(m.sentimento_delta, 2), variacaoTexto(m.sentimento_delta, ma.sentimento_delta, 's'), 'alto'],
-            ['REABERTURAS', num(m.reaberturas), variacaoTexto(m.reaberturas, ma.reaberturas, 'n'), 'baixo'],
-            ['CHURN APÓS ATENDIMENTO', num(m.churn_apos_tratativa), variacaoTexto(m.churn_apos_tratativa, ma.churn_apos_tratativa, 'n'), 'baixo'],
-          ].map(([t, v, va, melhor]) => <div className="rs-kpi" key={t}><span>{t}</span><b>{v}</b><em className={classeVar(va.delta, melhor)}>{va.txt} vs. sem. anterior</em></div>)}
-        </div>
-      </Secao>
+      </div>
 
-      {/* ------------------------------------------------ 02 painel */}
-      <Secao n={2} titulo="Painel de indicadores" sub={`Semana ${rotuloSemana} · anterior ${br(dados.periodo.anterior_inicio)} a ${br(dados.periodo.anterior_fim)} · acumulado até ${br(dados.periodo.fim)}`}>
-        <div className="rs-painel">
-          {PAINEL.map(([grupo, itens]) => <div key={grupo} className="rs-painel-grupo">
-            <span className="rs-mini-tit">{grupo}</span>
-            <table className="rs-tabela"><thead><tr><th>Indicador</th><th className="n">Semana</th><th className="n">Anterior</th><th className="n">Variação</th><th className="n">Acumulado</th></tr></thead>
-              <tbody>{itens.map(([k, rotulo, tipo, melhor, formula]) => { const va = variacaoTexto(m[k], ma[k], tipo); return <tr key={k}>
-                <td><span className="rs-ind" title={formula}>{rotulo}<small>{formula}</small></span></td>
-                <td className="n"><b>{fmt(m[k], tipo)}</b></td><td className="n">{fmt(ma[k], tipo)}</td>
-                <td className={`n rs-var ${classeVar(va.delta, melhor)}`}>{va.txt}</td><td className="n">{fmt(mc[k], tipo)}</td></tr> })}</tbody></table>
-          </div>)}
-        </div>
-        <div className="rs-nota">Concluído não é resolvido. Churn de clientes tratados é indício, não prova de efeito do piloto, porque a fila prioriza clientes de maior risco.</div>
-      </Secao>
+      <div className="rs2-meta">
+        {dados?.periodo?.gerado_em && <>Gerado em <b>{brHora(dados.periodo.gerado_em)}</b></>}
+        {dados?.base?.data_d0_max && <> · base D0 até <b>{dados.base.data_d0_max}</b></>}
+        {amostraPequena && temTratativas && <> · <b className="alerta">AMOSTRA &lt; {AMOSTRA_MINIMA} · RESULTADOS INDICATIVOS</b></>}
+      </div>
+      <div className="rs2-msg" aria-live="polite">{msg}</div>
 
-      {/* ------------------------------------------------ 03 tendência */}
-      <Secao n={3} titulo="Tendência das últimas 8 semanas" sub="Leitura de direção: uma semana isolada não forma tendência.">
-        <div className="rs-tendencias">
-          {[['tratativas', 'Tratativas', (v) => num(v)], ['contato_efetivo_pct', 'Contato efetivo', pct], ['concluidas_sem_contato_pct', 'Concluídas sem contato', pct], ['sentimento_delta', 'Δ sentimento', (v) => sinal(v, 2)], ['reaberturas', 'Reaberturas', (v) => num(v)]].map(([k, t, f]) => {
-            const mx = maxTend(k)
-            return <div className="rs-tend" key={k}><span className="rs-mini-tit">{t}</span>
-              <div className="rs-tend-barras">{dados.tendencia.map((x, i) => <div key={x.semana} className={`rs-tend-col ${i === dados.tendencia.length - 1 ? 'atual' : ''}`} title={`${x.rotulo}: ${f(x[k])}`}>
-                <small>{x[k] === null || x[k] === undefined ? '' : f(x[k])}</small><i style={{ height: `${x[k] ? Math.max(4, (Math.abs(Number(x[k])) / mx) * 100) : 2}%` }} /><em>{x.rotulo}</em></div>)}</div>
+      {erro && <div className="rs2-aviso" role="alert">{erro}<br /><small>Rota usada: <code>{ROTA_RELATORIO}</code></small></div>}
+
+      {dados && !temTratativas && (
+        <div className="rs2-aviso" role="status">
+          <b>Semana {semana} sem tratativas registradas.</b> O report deve ser da semana fechada.{' '}
+          <button type="button" onClick={() => setInicio(somaDias(segunda(new Date()), -7))}>IR PARA A ÚLTIMA FECHADA</button>
+        </div>
+      )}
+
+      {preview && podeEnviar && (
+        <div className="rs2-secao no-print">
+          <div className="rs2-sec-topo"><span className="rs2-n">✉</span><div><h3>Pré-visualização do e-mail</h3><p>Assunto: {assunto}</p></div></div>
+          <div className="rs2-preview" dangerouslySetInnerHTML={{ __html: emailHtml() }} />
+        </div>
+      )}
+
+      {dados && temTratativas && (
+        <>
+          {/* 01 · Resumo executivo */}
+          <Secao n={1} titulo="Resumo executivo" sub="Números da semana comparados à semana anterior. A leitura escrita abaixo também vai para o e-mail.">
+            <div className="rs2-kpis">
+              <div className="rs2-kpi"><b>{num(S.tratativas)}</b><span>tratativas · {pct0(S.concluidas_pct)} concluídas</span><Variacao v={dp(S.tratativas, A.tratativas)} sufixo="" /></div>
+              <div className="rs2-kpi"><b>{pct(S.contato_efetivo_pct)}</b><span>contato efetivo · {num(S.contato_efetivo)} clientes</span><Variacao v={varEfetivo} /></div>
+              <div className="rs2-kpi"><b>{dec(S.sentimento_inicio)} → {dec(S.sentimento_fim)}</b><span>sentimento · {num(S.sentimento_avaliadas)} avaliados</span><Variacao v={varDelta} sufixo=" no ganho" /></div>
+              <div className={`rs2-kpi${criticos?.length ? ' vermelho' : ''}`}><b>{semCriticos ? '–' : num(criticos.length)}</b><span>casos com nota final ≤ 3</span></div>
+              <div className="rs2-kpi"><b>{num(S.em_acompanhamento)}</b><span>em acompanhamento</span></div>
             </div>
-          })}
-        </div>
-      </Secao>
+            <ul className="rs2-pontos">
+              {destaques.map((p) => <li key={p}>{p}</li>)}
+              {atencao && <li className="atencao">Ponto de atenção: {atencao}</li>}
+              {textoEvolucao && <li>{textoEvolucao}</li>}
+            </ul>
+            <label htmlFor="rs2-conclusao" style={{ fontSize: 12, opacity: 0.8 }}>Leitura da semana (opcional · até 2 frases · vai para o e-mail)</label>
+            <textarea id="rs2-conclusao" value={conclusao} onChange={(e) => setConclusao(e.target.value)}
+              placeholder="Ex.: A abordagem proativa elevou o contato efetivo; os casos críticos seguem com a área técnica e retorno agendado." />
+          </Secao>
 
-      {/* ------------------------------------------------ 04 funil */}
-      <Secao n={4} titulo="Funil operacional da semana" sub="Cada etapa é parte da anterior. A maior queda é o principal ponto de melhoria.">
-        <div className="rs-funil">{dados.funil.map((f, i) => <div className="rs-funil-linha" key={f.etapa}>
-          <span>{i + 1}. {f.etapa}</span><Barra valor={f.qtd} max={funilMax} tom="funil" /><b>{num(f.qtd)}</b>
-          <small>{f.pct_anterior === null ? '100%' : `${pct(f.pct_anterior)} da etapa anterior`}</small></div>)}</div>
-        <div className="rs-funil-lado">
-          <div><b>{num(dados.funil_paralelo?.concluidos_sem_contato)}</b><span>concluídos sem contato efetivo</span></div>
-          <div><b>{num(dados.funil_paralelo?.em_acompanhamento)}</b><span>em acompanhamento (retorno agendado)</span></div>
-          <div><b>{num(dados.funil_paralelo?.so_tentativa)}</b><span>apenas tentativas, sem tratativa</span></div>
-        </div>
-      </Secao>
+          {/* 02 · Casos críticos */}
+          <Secao n={2} titulo="Casos críticos · sentimento final ≤ 3" sub="Todas as tratativas com nota final de 0 a 3. Somente estes casos vão para o e-mail. Conclusão operacional não comprova resolução.">
+            {semCriticos ? (
+              <div className="rs2-aviso" role="alert">O backend não enviou os casos críticos. Não é possível afirmar que a semana não teve casos críticos.</div>
+            ) : criticos.length ? (
+              <div className="rs2-casos">
+                {criticos.map((c, i) => {
+                  const k = `c-${c.registro_id || c.chave || i}`
+                  const tl = Array.isArray(c.linha_do_tempo) ? c.linha_do_tempo : []
+                  return (
+                    <article className="rs2-caso" key={k}>
+                      <div className="rs2-caso-topo">
+                        <span className="rs2-nota">NOTA {c.nota_final}/5</span>
+                        <b>Contrato {c.contrato || contrato(c.chave)}</b>
+                        <small>{[c.cidade, c.responsavel, brHora(c.registrado_em)].filter(Boolean).join(' · ')}</small>
+                      </div>
+                      <dl>
+                        <dt>Relato</dt><dd>{relato(c)}</dd>
+                        <dt>Ação</dt><dd>{acao(c)}</dd>
+                        <dt>Situação</dt><dd>{c.situacao || 'Em acompanhamento'}{c.retorno ? ` · retorno ${br(c.retorno)}` : ''}</dd>
+                      </dl>
+                      {tl.length > 0 && (
+                        <>
+                          <button type="button" className="rs2-link no-print" onClick={() => alternar(k)}>{abertos[k] ? '▾ ocultar histórico' : `▸ histórico (${tl.length})`}</button>
+                          {abertos[k] && <ol className="rs2-tl">{tl.map((e, j) => <li key={j}><small>{brHora(e.em)}</small>{e.texto}</li>)}</ol>}
+                        </>
+                      )}
+                    </article>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="rs2-vazio">Nenhum cliente finalizou a tratativa com nota ≤ 3 nesta semana.</div>
+            )}
+          </Secao>
 
-      {/* ------------------------------------------------ 05 diagnóstico */}
-      <Secao n={5} titulo="Diagnóstico das dores" sub="Onde está a dor, o que fizemos e o que funcionou.">
-        <div className="rs-grid-3">
-          <Ranking titulo="CATEGORIA DA DOR" itens={d.categorias || []} />
-          <Ranking titulo="AÇÕES TOMADAS" itens={d.acoes || []} />
-          <Ranking titulo="RESULTADO DO CONTATO" itens={d.resultados || []} />
-        </div>
-        <span className="rs-mini-tit">RANKING DE CAUSAS RAIZ · VARIAÇÃO VS. SEMANA ANTERIOR</span>
-        <Tabela colunas={[
-          { k: 'pos', t: '#', f: (x) => (d.causas || []).indexOf(x) + 1 },
-          { k: 'nome', t: 'Causa raiz' }, { k: 'categoria', t: 'Categoria', f: (x) => x.categoria || 'Não classificada' },
-          { k: 'qtd', t: 'Casos', num: true }, { k: 'pct', t: '% semana', num: true, f: (x) => pct(x.pct) },
-          { k: 'anterior', t: 'Sem. ant.', num: true }, { k: 'var', t: 'Tendência', num: true, f: (x) => <span className={x.var > 0 ? 'rs-up' : x.var < 0 ? 'rs-down' : ''}>{x.var > 0 ? `↑ +${x.var}` : x.var < 0 ? `↓ ${x.var}` : '→ 0'}</span> },
-        ]} linhas={d.causas || []} />
-        <span className="rs-mini-tit">CAUSA × AÇÃO × RESULTADO</span>
-        <p className="rs-ajuda">Qual ação funciona melhor para cada dor. Combinações com menos de 3 casos aparecem esmaecidas e não geram insight automático.</p>
-        <Tabela colunas={[
-          { k: 'causa', t: 'Causa raiz' }, { k: 'acao', t: 'Ação tomada' }, { k: 'qtd', t: 'Casos', num: true },
-          { k: 'contato_pct', t: 'Contato efetivo', num: true, f: (x) => pct(x.contato_pct) },
-          { k: 'conc_com_contato_pct', t: 'Concl. c/ contato', num: true, f: (x) => pct(x.conc_com_contato_pct) },
-          { k: 'delta_sentimento', t: 'Δ sentimento', num: true, f: (x) => <span className={x.delta_sentimento > 0 ? 'rs-up' : x.delta_sentimento < 0 ? 'rs-down' : ''}>{sinal(x.delta_sentimento, 2)}{x.avaliadas ? ` (${x.avaliadas})` : ''}</span> },
-        ]} linhas={(d.causa_acao || []).map((x) => ({ ...x, _fraco: x.qtd < 3 }))} />
-        <div className="rs-grid-3">
-          <Ranking titulo="TERRITÓRIO" itens={d.territorios || []} />
-          <Ranking titulo="CIDADES (TOP 12)" itens={d.cidades || []} />
-          <Ranking titulo="PRIORIDADE DO CLIENTE" itens={d.prioridades || []} />
-        </div>
-        <div className="rs-grid-2">
-          <Ranking titulo="MOMENTO DO ATENDIMENTO (DIAS DE VIDA)" itens={d.faixas_dia_vida || []} />
-          <Ranking titulo="DIA DA SEMANA DO ATENDIMENTO" itens={d.dias_semana || []} />
-        </div>
-      </Secao>
+          {/* 03 · Dores e ações */}
+          <Secao n={3} titulo="Principais dores e ações" sub="Causas raiz da semana, comparadas à semana anterior.">
+            <Tabela vazio="Nenhuma causa registrada na semana." linhas={causas} colunas={[
+              { k: 'nome', t: 'CAUSA RAIZ' }, { k: 'categoria', t: 'CATEGORIA', f: (x) => x.categoria || '–' },
+              { k: 'qtd', t: 'CASOS', num: true, f: (x) => num(x.qtd) }, { k: 'pct', t: '% SEMANA', num: true, f: (x) => pct(x.pct) },
+              { k: 'anterior', t: 'SEM. ANT.', num: true, f: (x) => num(x.anterior) }, { k: 'acao', t: 'AÇÃO MAIS USADA', f: (x) => x.acao || '–' },
+            ]} />
+          </Secao>
 
-      {/* ------------------------------------------------ 06 contactabilidade */}
-      <Secao n={6} titulo="Tentativas de contato" sub="Resultado de cada etapa. Ajuda a decidir canal e horário das próximas tentativas.">
-        <Tabela colunas={[
-          { k: 'etapa', t: 'Etapa', f: (x) => `${x.etapa}ª tentativa` }, { k: 'total', t: 'Registros', num: true },
-          { k: 'r', t: 'Resultados', f: (x) => Object.entries(x.resultados).map(([r, n]) => `${r}: ${n}`).join(' · ') },
-        ]} linhas={dados.tentativas || []} vazio="Nenhuma tentativa registrada no período." />
-        <div className="rs-funil-lado">
-          <div><b>{num(m.clientes_com_tentativa)}</b><span>clientes com tentativa</span></div>
-          <div><b>{num(m.tentativas_por_cliente, 1)}</b><span>tentativas por cliente</span></div>
-          <div><b>{num(m.sem_contato_3)}</b><span>sem contato após 3 tentativas ({pct(m.sem_contato_3_pct)})</span></div>
-        </div>
-      </Secao>
+          {/* 04 · Orientação App */}
+          <Secao n={4} titulo="Orientação App e acessibilidade digital" sub="Clientes que precisaram de apoio para usar o aplicativo e os canais digitais.">
+            {app ? (
+              <>
+                <div className="rs2-kpis">
+                  <div className="rs2-kpi"><b>{num(app.tratativas)}</b><span>tratativas com Orientação App</span></div>
+                  <div className="rs2-kpi"><b>{num(app.clientes)}</b><span>clientes orientados</span></div>
+                  <div className="rs2-kpi"><b>{pct(app.participacao_pct)}</b><span>das tratativas da semana</span></div>
+                  <div className="rs2-kpi"><b>{num(app.em_acompanhamento)}</b><span>em acompanhamento</span></div>
+                </div>
+                <p className="rs2-nota-met">Clientes com menor familiaridade com tecnologia, como parte do público idoso, tendem a precisar de orientação guiada. {app.nota_metodologica}</p>
+                {app.casos?.length > 0 && (
+                  <>
+                    <button type="button" className="rs2-link no-print" onClick={() => alternar('app')}>{abertos.app ? '▾ ocultar casos' : `▸ ver casos orientados (${app.casos.length})`}</button>
+                    {abertos.app && (
+                      <Tabela limite={50} vazio="" linhas={app.casos} colunas={[
+                        { k: 'contrato', t: 'CONTRATO' }, { k: 'causas', t: 'DIFICULDADE', f: (x) => lista(x.causas).join(', ') || '–' },
+                        { k: 'situacao', t: 'SITUAÇÃO' }, { k: 'observacao', t: 'REGISTRO', f: (x) => x.observacao || '–' },
+                      ]} />
+                    )}
+                  </>
+                )}
+              </>
+            ) : <div className="rs2-vazio">O backend não enviou os dados de Orientação App.</div>}
+          </Secao>
 
-      {/* ------------------------------------------------ 07 reaberturas */}
-      <Secao n={7} titulo="Reaberturas e efetividade da solução" sub="Retornos em até 7 dias sugerem solução paliativa ou expectativa não alinhada.">
-        <Tabela colunas={[
-          { k: 'chave_mascarada', t: 'Cliente' }, { k: 'cidade', t: 'Cidade' },
-          { k: 'concluido_em', t: 'Concluído', f: (x) => br(x.concluido_em) }, { k: 'reaberto_em', t: 'Retornou', f: (x) => br(x.reaberto_em) },
-          { k: 'dias', t: 'Dias', num: true, f: (x) => <span className={x.dias !== null && x.dias <= 7 ? 'rs-down' : ''}>{num(x.dias)}</span> },
-          { k: 'ordem', t: 'Nª', num: true }, { k: 'origem', t: 'Origem' }, { k: 'canal', t: 'Canal' }, { k: 'motivo', t: 'Motivo do retorno' },
-          { k: 'causa_original', t: 'Causa original' }, { k: 'acao_original', t: 'Ação original' },
-        ]} linhas={dados.reaberturas || []} vazio="Nenhum caso reaberto na semana." />
-      </Secao>
-
-      {/* ------------------------------------------------ 08 casos */}
-      <Secao n={8} titulo="Casos de destaque" sub="Selecionados automaticamente pelos casos que mais ensinam, no máximo 2 por tipo. Registre o aprendizado de cada um.">
-        {(dados.casos_destaque || []).length ? <div className="rs-casos">{dados.casos_destaque.map((c) => <article className={`rs-caso t-${c.tipo.split(' ')[0].toLowerCase()}`} key={c.chave}>
-          <div className="rs-caso-topo"><span className="rs-tag">{c.tipo.toUpperCase()}</span><b>{c.chave_mascarada}</b><small>{[c.cidade, c.territorio, c.prioridade, c.dia_vida_no_contato !== null ? `D+${c.dia_vida_no_contato}` : null].filter(Boolean).join(' · ')}</small></div>
-          <p className="rs-caso-motivo">{c.motivo_selecao}</p>
-          <dl>
-            <dt>Categoria · causa</dt><dd>{[c.categorias.join(' + '), c.causas.join(', ')].filter(Boolean).join(' · ') || '–'}</dd>
-            <dt>Ação tomada</dt><dd>{c.acoes.join(', ') || '–'}</dd>
-            <dt>Resultado</dt><dd>{c.resultado || '–'}{c.referencia_em ? ` em ${brHora(c.referencia_em)}` : ''} · situação atual: {c.situacao}</dd>
-            <dt>Sentimento</dt><dd>{c.sentimento_inicio || '–'} → {c.sentimento_fim || '–'}</dd>
-            <dt>Responsável</dt><dd>{c.responsavel || '–'}</dd>
-          </dl>
-          {c.observacao && <blockquote>{c.observacao}</blockquote>}
-          <button type="button" className="rs-link no-print" onClick={() => setAbertos((a) => ({ ...a, [c.chave]: !a[c.chave] }))}>{abertos[c.chave] ? '▾ ocultar linha do tempo' : `▸ linha do tempo (${c.linha_do_tempo.length})`}</button>
-          {(abertos[c.chave]) && <ol className="rs-timeline">{c.linha_do_tempo.map((e, i) => <li key={i} className={e.tipo}><small>{brHora(e.em)}</small>{e.texto}</li>)}</ol>}
-          <label><span className="rs-mini-tit">APRENDIZADO E ENCAMINHAMENTO</span>
-            <textarea className="in" rows={2} value={conteudo.aprendizados?.[c.chave] || ''} onChange={(e) => editarAprendizado(c.chave, e.target.value)} placeholder="O que este caso ensina e o que fazer com isso" /></label>
-        </article>)}</div> : <div className="rs-vazio">Nenhum caso atendeu aos critérios de destaque nesta semana.</div>}
-      </Secao>
-
-        {/* ------------------------------------------------ avaliações críticas e inclusão digital */}
-        <Secao n="8A" titulo="Avaliações críticas · nota final de 0 a 3" sub="Todas as tratativas com sentimento no fim de 0 a 3 registradas na semana. Sem limite de casos; conclusão operacional não comprova resolução.">
-          <div className="rs-funil-lado"><div><b>{num(dados.avaliacoes_criticas?.length || 0)}</b><span>avaliações finais de 0 a 3</span></div></div>
-          {(dados.avaliacoes_criticas || []).length ? <div className="rs-casos">{dados.avaliacoes_criticas.map((c) => <article className="rs-caso" key={c.registro_id} style={{ borderLeft: '4px solid #c83232' }}>
-            <div className="rs-caso-topo"><span className="rs-tag">NOTA FINAL {c.nota_final}/5</span><b>Contrato {c.contrato}</b><small>{c.cidade || 'Cidade não informada'} · {c.responsavel || 'Responsável não informado'}</small></div>
-            <p className="rs-caso-motivo">{c.observacao || 'Sem observação registrada.'}</p>
-            <dl><dt>Causa</dt><dd>{c.causas.join(', ') || 'Não informada'}</dd><dt>Ações</dt><dd>{c.acoes.join(', ') || 'Não informadas'}</dd><dt>Resultado</dt><dd>{c.resultado || 'Não informado'}</dd><dt>Situação</dt><dd>{c.situacao}{c.retorno ? ` · retorno ${br(c.retorno)}` : ''}</dd></dl>
-            <button type="button" className="rs-link no-print" onClick={() => setAbertos((a) => ({ ...a, [`crit-${c.registro_id}`]: !a[`crit-${c.registro_id}`] }))}>{abertos[`crit-${c.registro_id}`] ? '▾ ocultar histórico' : `▸ histórico (${c.linha_do_tempo.length})`}</button>
-            {abertos[`crit-${c.registro_id}`] && <ol className="rs-timeline">{c.linha_do_tempo.map((e, i) => <li key={i} className={e.tipo}><small>{brHora(e.em)}</small>{e.texto}</li>)}</ol>}
-          </article>)}</div> : <div className="rs-vazio">Nenhuma avaliação final de 0 a 3 registrada nesta semana.</div>}
-        </Secao>
-        <Secao n="8B" titulo="Orientação App e acessibilidade digital" sub="Volume de suporte ao uso do aplicativo, dificuldades registradas e oportunidades de atendimento assistido.">
-          <div className="rs-funil-lado">
-            <div><b>{num(dados.orientacao_app?.tratativas || 0)}</b><span>tratativas com Orientação App</span></div>
-            <div><b>{num(dados.orientacao_app?.clientes || 0)}</b><span>clientes únicos orientados</span></div>
-            <div><b>{pct(dados.orientacao_app?.participacao_pct)}</b><span>participação nas tratativas</span></div>
-            <div><b>{num(dados.orientacao_app?.em_acompanhamento || 0)}</b><span>tratativas em acompanhamento</span></div>
-          </div>
-          <p className="rs-nota">{dados.orientacao_app?.nota_metodologica || 'Sem dados de faixa etária disponíveis para este relatório.'}</p>
-          <p className="rs-ajuda">Leitura qualitativa: dificuldades com instalação, acesso, faturas e suporte digital podem exigir atendimento guiado, especialmente para clientes com menor familiaridade tecnológica. A participação de idosos precisa ser comprovada com dados etários antes de ser quantificada.</p>
-          <Tabela colunas={[{k:'nome',t:'Causas registradas'}, {k:'qtd',t:'Ocorrências',num:true}]} linhas={dados.orientacao_app?.causas || []} vazio="Nenhuma causa registrada nas orientações da semana." />
-          <Tabela colunas={[{k:'contrato',t:'Contrato'}, {k:'resultado',t:'Contato'}, {k:'causas',t:'Dificuldades',f:(x)=>x.causas.join(', ') || 'Não informadas'}, {k:'situacao',t:'Situação'}, {k:'observacao',t:'Registro'}]} linhas={dados.orientacao_app?.casos || []} vazio="Nenhuma Orientação App registrada na semana." />
-        </Secao>
-      {/* ------------------------------------------------ 09 insights */}
-      <Secao n={9} titulo="Insights automáticos" sub="Observação, evidência, implicação e ação. Confiança: Alta ≥ 30 casos · Média 10–29 · Baixa < 10.">
-        <div className="rs-insights">{(dados.insights || []).map((i, k) => <div className={`rs-insight ${i.nivel}`} key={k}>
-          <div className="rs-insight-topo"><span>{NIVEL[i.nivel] || 'LEITURA'}</span><em>Confiança: {i.confianca}</em></div>
-          <b>{i.titulo}</b>
-          <p><strong>Evidência:</strong> {i.evidencia}</p>
-          <p><strong>Implicação:</strong> {i.implicacao}</p>
-          <p><strong>Ação sugerida:</strong> {i.acao}</p>
-          <button type="button" className="rs-link no-print" onClick={() => { editar('plano', [...conteudo.plano, { ...novaAcao(), acao: i.acao, origem: i.titulo }]); onAvisar?.('Ação adicionada ao plano') }}>+ levar para o plano de ação</button>
-        </div>)}</div>
-      </Secao>
-
-      {/* ------------------------------------------------ 10 equipe */}
-      <Secao n={10} titulo="Leitura por responsável" sub="Para apoiar a distribuição da fila, não para ranquear pessoas. Volumes diferentes geram percentuais pouco comparáveis.">
-        <Tabela colunas={[
-          { k: 'nome', t: 'Responsável' }, { k: 'qtd', t: 'Tratativas', num: true }, { k: 'clientes', t: 'Clientes', num: true },
-          { k: 'tentativas', t: 'Tentativas', num: true }, { k: 'contato_pct', t: 'Contato efetivo', num: true, f: (x) => pct(x.contato_pct) },
-          { k: 'concluidas', t: 'Concluídas', num: true }, { k: 'delta_sentimento', t: 'Δ sentimento', num: true, f: (x) => sinal(x.delta_sentimento, 2) },
-        ]} linhas={dados.equipe || []} />
-      </Secao>
-
-      {/* ------------------------------------------------ 11 plano */}
-      <Secao n={11} titulo="Plano de ação" sub="Toda ação com responsável, prazo e indicador de sucesso."
-        acao={<div className="rs-botoes no-print"><button type="button" className="btn" onClick={importarPendentes}>↧ PENDENTES DA SEMANA ANTERIOR</button><button type="button" className="btn" onClick={() => editar('plano', [...conteudo.plano, novaAcao()])}>+ NOVA AÇÃO</button></div>}>
-        {conteudo.plano.length ? <div className="rs-tabela-wrap"><table className="rs-tabela rs-plano"><thead><tr><th>Ação</th><th>Origem</th><th>Responsável</th><th>Prazo</th><th>Indicador de sucesso</th><th>Status</th><th className="no-print" /></tr></thead>
-          <tbody>{conteudo.plano.map((a) => <tr key={a.id}>
-            <td><textarea className="in" rows={2} value={a.acao} onChange={(e) => editarAcao(a.id, 'acao', e.target.value)} /></td>
-            <td><input className="in" value={a.origem} onChange={(e) => editarAcao(a.id, 'origem', e.target.value)} /></td>
-            <td><input className="in" value={a.responsavel} onChange={(e) => editarAcao(a.id, 'responsavel', e.target.value)} /></td>
-            <td><input className="in" type="date" value={a.prazo} onChange={(e) => editarAcao(a.id, 'prazo', e.target.value)} /></td>
-            <td><input className="in" value={a.indicador} onChange={(e) => editarAcao(a.id, 'indicador', e.target.value)} /></td>
-            <td><select className={`in rs-st ${a.status === 'Concluída' ? 'ok' : a.status === 'Em andamento' ? 'and' : ''}`} value={a.status} onChange={(e) => editarAcao(a.id, 'status', e.target.value)}>{STATUS_ACAO.map((s) => <option key={s}>{s}</option>)}</select></td>
-            <td className="no-print"><button type="button" className="rs-x" title="Remover ação" onClick={() => editar('plano', conteudo.plano.filter((x) => x.id !== a.id))}>✕</button></td>
-          </tr>)}</tbody></table></div> : <div className="rs-vazio">Nenhuma ação registrada. Use os insights acima ou adicione manualmente.</div>}
-        {(dados.analise_anterior?.conteudo?.plano || []).length > 0 && <>
-          <span className="rs-mini-tit">ACOMPANHAMENTO · PLANO DA SEMANA ANTERIOR</span>
-          <Tabela colunas={[{ k: 'acao', t: 'Ação' }, { k: 'responsavel', t: 'Responsável' }, { k: 'prazo', t: 'Prazo', f: (x) => br(x.prazo) }, { k: 'status', t: 'Status registrado' }]} linhas={dados.analise_anterior.conteudo.plano} />
-        </>}
-        <label className="rs-obs"><span className="rs-mini-tit">OBSERVAÇÕES GERAIS DA SEMANA</span>
-          <textarea className="in" rows={3} value={conteudo.observacoes} onChange={(e) => editar('observacoes', e.target.value)} placeholder="Contexto que explica os números: feriados, mudança de processo, instabilidade de sistema…" /></label>
-      </Secao>
-
-      {/* ------------------------------------------------ 12 qualidade */}
-      <Secao n={12} titulo="Qualidade dos dados e limitações" sub="O que pode distorcer a leitura desta semana.">
-        <Tabela colunas={[{ k: 'item', t: 'Verificação' }, { k: 'qtd', t: 'Registros', num: true }, { k: 'pct', t: '%', num: true, f: (x) => pct(x.pct) }, { k: 'base', t: 'Sobre' }, { k: 'impacto', t: 'Impacto na análise' }]}
-          linhas={dados.qualidade || []} />
-        <ul className="rs-lista rs-limites">
-          <li><b>Base de clientes:</b> {dados.base?.disponivel ? `carregada em ${dados.base.carregado_em || '–'}; churn recente pode ainda não constar.` : `indisponível (${dados.base?.erro || 'sem detalhes'}); território, cidade e churn não foram cruzados.`}</li>
-          <li><b>Viés de seleção:</b> clientes tratados são priorizados por risco; comparações com a base não são causais.</li>
-          <li><b>Categorias:</b> tratativas antigas sem categoria têm a categoria inferida pela causa raiz.</li>
-          <li><b>Amostra:</b> {num(m.tratativas)} tratativa(s) na semana{dados.amostra_pequena ? ', abaixo do mínimo de 30; leia os percentuais como indicativos.' : '.'}</li>
-        </ul>
-      </Secao>
-
-      {/* ------------------------------------------------ rodapé de salvamento */}
-      <div className="card rs-salvar no-print">
-        <div><b>{alterado ? 'Há alterações não salvas' : 'Análise sincronizada'}</b><small>Resumo, status, aprendizados e plano de ação ficam salvos no MySQL por semana{territorio || responsavel ? ' e por filtro' : ''}.</small></div>
-        <select className="in" value={autor} onChange={(e) => setAutor(e.target.value)} aria-label="Quem está salvando"><option value="">QUEM ESTÁ SALVANDO?</option>{RESPONSAVEIS.map((r) => <option key={r}>{r}</option>)}</select>
-        <button type="button" className="btn red" disabled={salvando || !alterado} onClick={salvar}>{salvando ? 'SALVANDO…' : '✓ SALVAR ANÁLISE'}</button>
-      </div>
-
-      <details className="card rs-email no-print"><summary>PRÉVIA DO RESUMO PARA E-MAIL</summary><textarea readOnly rows={16} value={textoEmail} /></details>
-      {statusAtual && <div className="print-only rs-print-status">Status do piloto: {statusAtual.rotulo}</div>}
-    </>}
-  </section>
-}
-
-// ============================================================ aba principal
-// Central única de relatórios:
-// FECHAMENTO DETALHADO (padrão) · caso a caso, padrão de prestação de contas.
-// RESUMO DO DIA · KPIs do dia (ou todo o período), insights e texto para e-mail.
-// ANÁLISE SEMANAL · indicadores, tendências, insights e plano de ação.
-const MODOS = [
-  { id: 'fechamento', rotulo: '◎ FECHAMENTO DETALHADO' },
-  { id: 'resumo', rotulo: '◷ RESUMO DO DIA' },
-  { id: 'analise', rotulo: '▤ ANÁLISE SEMANAL' },
-]
-export default function RelatorioSemanal({ territorio = '', versao = 0, onAvisar }) {
-  const [modo, setModo] = useState(() => {
-    try { return MODOS.some((m) => m.id === localStorage.getItem('relatorio:modo')) ? localStorage.getItem('relatorio:modo') : 'fechamento' } catch { return 'fechamento' }
-  })
-  const trocar = (id) => { setModo(id); try { localStorage.setItem('relatorio:modo', id) } catch { /* sem armazenamento */ } }
-  return <>
-    <div className="fx-modos no-print" role="tablist" aria-label="Tipo de relatório">
-      {MODOS.map((m) => <button key={m.id} type="button" role="tab" aria-selected={modo === m.id} className={modo === m.id ? 'on' : ''} onClick={() => trocar(m.id)}>{m.rotulo}</button>)}
+          {/* 05 · Insights */}
+          <Secao n={5} titulo="Insights da semana" sub={`Observação, evidência e ação. Confiança: Alta ≥ ${AMOSTRA_MINIMA} casos · Média 10–29 · Baixa < 10.`}>
+            {insights.length ? insights.map((x, i) => (
+              <div className={`rs2-ins ${x.nivel || ''}`} key={i}>
+                {typeof x === 'string' ? x : (
+                  <>
+                    <b>{x.titulo}</b>
+                    {x.evidencia && <div>{x.evidencia}</div>}
+                    {x.implicacao && <div><small>Implicação:</small> {x.implicacao}</div>}
+                    {x.acao && <div><small>Ação:</small> {x.acao}</div>}
+                    {x.confianca && x.confianca !== '—' && <small>Confiança: {x.confianca}</small>}
+                  </>
+                )}
+              </div>
+            )) : <div className="rs2-vazio">Nenhum insight automático para esta semana.</div>}
+          </Secao>
+        </>
+      )}
     </div>
-    {modo === 'fechamento' && <FechamentoResponsavel territorio={territorio} onAvisar={onAvisar} />}
-    {modo === 'resumo' && <ResumoDia versao={versao} onAvisar={onAvisar} />}
-    {modo === 'analise' && <AnaliseSemanal territorio={territorio} onAvisar={onAvisar} />}
-  </>
+  )
 }
